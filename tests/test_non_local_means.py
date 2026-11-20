@@ -5,19 +5,22 @@ import numpy as np
 import pytest
 import torch
 
+import dltoolbox.images.filters.non_local_means as nlm_module
 from dltoolbox.images.filters.non_local_means import non_local_means
 
-# Tolerances of the PyTorch implementation against OpenCV's CPU version, calibrated over sizes, noise
+# Tolerances of the Triton port against OpenCV's CPU version, calibrated over sizes, noise
 # levels, filter strengths, window sizes, seeds and bright images: the worst observed absolute
 # difference was 9 (needing rtol >= 0.022 at atol 5) and the worst mean absolute difference 0.59.
 ATOL = 5
 RTOL = 0.03
 MEAN_ABS_DIFF_BOUND = 1.0
 
-DEVICES = [
-    "cpu",
-    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")),
-]
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+requires_triton = pytest.mark.skipif(
+    not torch.cuda.is_available() or nlm_module.nlm_lab_triton is None, reason="CUDA with Triton not available"
+)
+
+DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
 
 
 @dataclass(frozen=True)
@@ -166,34 +169,56 @@ def test_float32_tensor_with_fractions_gives_whole_numbers(device: str) -> None:
     assert ((denoised >= 0) & (denoised <= 255)).all()
 
 
+@pytest.mark.parametrize("to_input", [np.asarray, torch.from_numpy], ids=["numpy", "tensor"])
 @pytest.mark.parametrize("value", [-1.0, -0.001, 255.5, 256.0, float("nan"), float("inf"), float("-inf")])
-def test_float32_tensor_out_of_bounds_raises(value: float) -> None:
-    image = torch.full((3, 32, 32), 128.0)
+def test_float32_out_of_bounds_raises(value: float, to_input) -> None:
+    image = np.full((3, 32, 32), 128.0, dtype=np.float32)
     image[1, 5, 7] = value
 
     with pytest.raises(ValueError, match=r"must be in \[0, 255\]"):
-        non_local_means(image)
+        non_local_means(to_input(image))
 
 
-def test_numpy_output_keeps_shape_dtype() -> None:
-    image = np.random.default_rng(0).integers(0, 256, (3, 32, 40), dtype=np.uint8)
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+def test_numpy_output_keeps_shape_dtype(dtype: type) -> None:
+    image = np.random.default_rng(0).integers(0, 256, (3, 32, 40)).astype(dtype)
 
     denoised = non_local_means(image)
 
     assert isinstance(denoised, np.ndarray)
     assert denoised.shape == image.shape
-    assert denoised.dtype == np.uint8
+    assert denoised.dtype == dtype
+
+
+def test_numpy_float32_with_whole_numbers_equals_uint8() -> None:
+    image = add_noise(clean_image(64, 80), sigma=15)
+
+    from_float = non_local_means(image.astype(np.float32), h=10.0)
+    from_uint8 = non_local_means(image, h=10.0)
+
+    np.testing.assert_array_equal(from_float, from_uint8.astype(np.float32))
+
+
+def test_numpy_float32_is_rounded_for_opencv() -> None:
+    image = add_noise(clean_image(64, 80), sigma=15)
+    # +0.3 rounds back to the original whole numbers
+    fractional = np.minimum(image.astype(np.float32) + 0.3, 255)
+
+    denoised = non_local_means(fractional, h=10.0)
+
+    np.testing.assert_array_equal(denoised, non_local_means(image, h=10.0).astype(np.float32))
 
 
 @pytest.mark.parametrize(
     "image",
     [
-        np.zeros((3, 32, 32), dtype=np.float32),
+        np.zeros((3, 32, 32), dtype=np.float64),
+        np.zeros((3, 32, 32), dtype=np.int32),
         torch.zeros((3, 32, 32), dtype=torch.float64),
         torch.zeros((3, 32, 32), dtype=torch.float16),
         torch.zeros((3, 32, 32), dtype=torch.int32),
     ],
-    ids=["numpy-float32", "tensor-float64", "tensor-float16", "tensor-int32"],
+    ids=["numpy-float64", "numpy-int32", "tensor-float64", "tensor-float16", "tensor-int32"],
 )
 def test_unsupported_dtype_raises(image: np.ndarray | torch.Tensor) -> None:
     with pytest.raises(TypeError, match="dtype must be uint8"):
@@ -249,9 +274,83 @@ def test_invalid_window_size_raises(name: str, size: int, to_input) -> None:
         non_local_means(image, **{name: size})
 
 
-def test_tensor_smaller_than_border_raises() -> None:
-    # default border is 21 // 2 + 7 // 2 = 13 pixels
-    image = torch.zeros((3, 13, 32), dtype=torch.uint8)
+def spy_on(monkeypatch: pytest.MonkeyPatch, name: str) -> list[str]:
+    """Replace a module function with a wrapper that records its calls."""
+    calls = []
+    original = getattr(nlm_module, name)
 
-    with pytest.raises(ValueError, match="must exceed"):
-        non_local_means(image)
+    def spy(*args, **kwargs):
+        calls.append(name)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(nlm_module, name, spy)
+    return calls
+
+
+def noisy_batch(device: str) -> torch.Tensor:
+    """Two different noisy uint8 images of shape (2, 3, 64, 80)."""
+    return torch.stack(
+        [
+            torch.from_numpy(add_noise(clean_image(64, 80), sigma=10, seed=0)),
+            torch.from_numpy(add_noise(clean_image(64, 80, bright=True), sigma=20, seed=1)),
+        ]
+    ).to(device)
+
+
+def opencv_per_image(images: torch.Tensor) -> torch.Tensor:
+    """Denoise each image of a uint8 batch through the numpy path, which calls OpenCV."""
+    return torch.stack([torch.from_numpy(non_local_means(image.cpu().numpy(), h=10.0)) for image in images])
+
+
+@requires_triton
+def test_cuda_tensor_uses_triton_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    triton_calls = spy_on(monkeypatch, "nlm_lab_triton")
+    opencv_calls = spy_on(monkeypatch, "_nlm_opencv")
+
+    non_local_means(torch.zeros((3, 32, 32), dtype=torch.uint8, device="cuda"))
+
+    assert triton_calls and not opencv_calls
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
+def test_cuda_tensor_without_triton_uses_opencv(dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(nlm_module, "nlm_lab_triton", None)
+    images = noisy_batch("cuda")
+
+    denoised = non_local_means(images.to(dtype), h=10.0)
+
+    assert denoised.device.type == "cuda"
+    assert denoised.dtype == dtype
+    torch.testing.assert_close(denoised.cpu(), opencv_per_image(images).to(dtype), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
+def test_cpu_tensor_uses_opencv(dtype: torch.dtype) -> None:
+    images = noisy_batch("cpu")
+
+    denoised = non_local_means(images.to(dtype), h=10.0)
+
+    assert denoised.dtype == dtype
+    torch.testing.assert_close(denoised, opencv_per_image(images).to(dtype), atol=0, rtol=0)
+
+
+def test_cpu_float32_tensor_is_rounded_for_opencv() -> None:
+    images = noisy_batch("cpu")
+    # +0.3 rounds back to the original whole numbers
+    fractional = images.float().add_(0.3).clamp_(max=255)
+
+    denoised = non_local_means(fractional, h=10.0)
+
+    torch.testing.assert_close(denoised, opencv_per_image(images).float(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_tensor_smaller_than_border_uses_opencv(device: str) -> None:
+    # the default Triton mirror padding is 21 // 2 + 7 // 2 = 13 pixels, so 13 rows are too few for it
+    image = torch.from_numpy(add_noise(clean_image(13, 40), sigma=10)).to(device)
+
+    denoised = non_local_means(image, h=10.0)
+
+    assert denoised.device == image.device
+    torch.testing.assert_close(denoised.cpu(), opencv_per_image(image[None].cpu())[0], atol=0, rtol=0)
