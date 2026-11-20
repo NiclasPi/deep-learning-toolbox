@@ -130,16 +130,49 @@ def test_float_h_equals_tuple(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
 @pytest.mark.parametrize("shape", [(3, 32, 40), (2, 3, 32, 40)])
-def test_tensor_output_keeps_shape_dtype_device(shape: tuple[int, ...], device: str) -> None:
-    image = torch.randint(0, 256, shape, dtype=torch.uint8, device=device)
+def test_tensor_output_keeps_shape_dtype_device(shape: tuple[int, ...], dtype: torch.dtype, device: str) -> None:
+    image = torch.randint(0, 256, shape, device=device).to(dtype)
 
     denoised = non_local_means(image)
 
     assert isinstance(denoised, torch.Tensor)
     assert denoised.shape == image.shape
-    assert denoised.dtype == torch.uint8
+    assert denoised.dtype == dtype
     assert denoised.device == image.device
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_float32_tensor_with_whole_numbers_equals_uint8(device: str) -> None:
+    image = torch.from_numpy(add_noise(clean_image(64, 80), sigma=15)).to(device)
+
+    from_float = non_local_means(image.float(), h=10.0)
+    from_uint8 = non_local_means(image, h=10.0)
+
+    torch.testing.assert_close(from_float, from_uint8.float(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_float32_tensor_with_fractions_gives_whole_numbers(device: str) -> None:
+    # 0 and 255 are valid bounds
+    image = torch.rand((3, 64, 80), generator=torch.Generator().manual_seed(0)).mul_(255).to(device)
+    image[:, 0, 0] = 0.0
+    image[:, 0, 1] = 255.0
+
+    denoised = non_local_means(image, h=10.0)
+
+    assert (denoised == denoised.round()).all()
+    assert ((denoised >= 0) & (denoised <= 255)).all()
+
+
+@pytest.mark.parametrize("value", [-1.0, -0.001, 255.5, 256.0, float("nan"), float("inf"), float("-inf")])
+def test_float32_tensor_out_of_bounds_raises(value: float) -> None:
+    image = torch.full((3, 32, 32), 128.0)
+    image[1, 5, 7] = value
+
+    with pytest.raises(ValueError, match=r"must be in \[0, 255\]"):
+        non_local_means(image)
 
 
 def test_numpy_output_keeps_shape_dtype() -> None:
@@ -154,10 +187,15 @@ def test_numpy_output_keeps_shape_dtype() -> None:
 
 @pytest.mark.parametrize(
     "image",
-    [np.zeros((3, 32, 32), dtype=np.float32), torch.zeros((3, 32, 32), dtype=torch.float32)],
-    ids=["numpy-float32", "tensor-float32"],
+    [
+        np.zeros((3, 32, 32), dtype=np.float32),
+        torch.zeros((3, 32, 32), dtype=torch.float64),
+        torch.zeros((3, 32, 32), dtype=torch.float16),
+        torch.zeros((3, 32, 32), dtype=torch.int32),
+    ],
+    ids=["numpy-float32", "tensor-float64", "tensor-float16", "tensor-int32"],
 )
-def test_non_uint8_raises(image: np.ndarray | torch.Tensor) -> None:
+def test_unsupported_dtype_raises(image: np.ndarray | torch.Tensor) -> None:
     with pytest.raises(TypeError, match="dtype must be uint8"):
         non_local_means(image)
 

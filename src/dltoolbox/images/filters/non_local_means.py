@@ -6,8 +6,8 @@ the pixel being denoised, so similar structures anywhere nearby reinforce each o
 stay sharp.
 
 Call ``non_local_means`` with a uint8 RGB image of shape (3, H, W), channels first for numpy arrays
-too. Tensors may also be a batch of shape (B, 3, H, W). The result has the same type, shape, dtype
-and device as the input::
+too. Tensors may also be a batch of shape (B, 3, H, W), and float32 with values in [0, 255]. The
+result has the same type, shape, dtype and device as the input::
 
     import torch
     from dltoolbox.images.filters.non_local_means import non_local_means
@@ -109,7 +109,7 @@ _LAB_AB_OFFSET_8BIT = 128.0
 
 
 def _rgb_to_lab(rgb: torch.Tensor) -> torch.Tensor:
-    """Convert uint8 RGB of shape (B, 3, H, W) to 8-bit Lab like OpenCV's ``COLOR_LRGB2Lab``.
+    """Convert RGB in [0, 255] of shape (B, 3, H, W) to 8-bit Lab like OpenCV's ``COLOR_LRGB2Lab``.
 
     The RGB values are treated as linear, without sRGB gamma. The Lab values use OpenCV's 8-bit
     encoding and are returned rounded, as integer-valued float32.
@@ -220,7 +220,8 @@ def non_local_means(
 
     Args:
         image: RGB image of dtype uint8 and shape (3, H, W). Tensors may also be a batch of shape
-            (B, 3, H, W); numpy arrays must be a single image.
+            (B, 3, H, W); numpy arrays must be a single image. Tensors may also be float32 with
+            values in [0, 255]; their result is rounded to whole numbers like the uint8 result.
         h: Filter strength on the same scale as OpenCV's ``h`` and ``hColor``: one number for both
             lightness (L) and color (ab), or a tuple ``(h_lightness, h_color)``. Must be positive.
             Bigger values remove more noise but also more detail. For color, OpenCV suggests 10 as
@@ -234,30 +235,39 @@ def non_local_means(
         The denoised image with the same type, shape, dtype and device as ``image``.
 
     Raises:
-        TypeError: If ``image`` is neither a numpy array nor a torch tensor, or its dtype is not uint8.
+        TypeError: If ``image`` is neither a numpy array nor a torch tensor, or its dtype is not uint8,
+            or float32 for tensors.
         ValueError: If any of these holds:
 
             - ``image`` is not of shape (3, H, W), or (B, 3, H, W) for tensors.
+            - A float32 ``image`` has values outside [0, 255], including NaN.
             - ``h`` is not positive.
             - A window size is not odd and positive.
             - A tensor image's height or width does not exceed
               ``search_window_size // 2 + template_window_size // 2``.
     """
     if isinstance(image, torch.Tensor):
-        is_uint8 = image.dtype == torch.uint8
+        is_valid_dtype = image.dtype in (torch.uint8, torch.float32)
+        expected_dtype = "uint8 or float32"
         is_valid_shape = (image.ndim == 3 and image.shape[0] == 3) or (image.ndim == 4 and image.shape[1] == 3)
         expected_shape = "(3, H, W) or (B, 3, H, W)"
     elif isinstance(image, np.ndarray):
-        is_uint8 = image.dtype == np.uint8
+        is_valid_dtype = image.dtype == np.uint8
+        expected_dtype = "uint8"
         is_valid_shape = image.ndim == 3 and image.shape[0] == 3
         expected_shape = "(3, H, W)"
     else:
         raise TypeError(f"Image type {type(image)} not supported")
 
-    if not is_uint8:
-        raise TypeError(f"Image dtype must be uint8, got {image.dtype}")
+    if not is_valid_dtype:
+        raise TypeError(f"Image dtype must be {expected_dtype}, got {image.dtype}")
     if not is_valid_shape:
         raise ValueError(f"Image must be of shape {expected_shape}, got {tuple(image.shape)}")
+    # comparisons with NaN are False, so NaN fails this check too
+    if image.dtype == torch.float32 and not ((image >= 0) & (image <= 255)).all():
+        raise ValueError(
+            f"Float32 image values must be in [0, 255], got values in [{image.min().item()}, {image.max().item()}]"
+        )
 
     h_lightness, h_color = (float(h), float(h)) if isinstance(h, (int, float)) else (float(h[0]), float(h[1]))
     if h_lightness <= 0 or h_color <= 0:
@@ -277,7 +287,7 @@ def non_local_means(
             template_window_size=template_window_size,
             search_window_size=search_window_size,
         )
-        dst = _lab_to_rgb(lab)
+        dst = _lab_to_rgb(lab).to(image.dtype)
         return dst if image.ndim == 4 else dst.squeeze(0)
     else:
         src = np.ascontiguousarray(image[::-1].transpose(1, 2, 0))  # (3, H, W) RGB -> (H, W, 3) BGR
