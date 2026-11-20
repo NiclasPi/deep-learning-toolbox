@@ -8,13 +8,6 @@ import torch
 import dltoolbox.images.filters.non_local_means as nlm_module
 from dltoolbox.images.filters.non_local_means import non_local_means
 
-# Tolerances of the Triton port against OpenCV's CPU version, calibrated over sizes, noise
-# levels, filter strengths, window sizes, seeds and bright images: the worst observed absolute
-# difference was 9 (needing rtol >= 0.022 at atol 5) and the worst mean absolute difference 0.59.
-ATOL = 1e-5
-RTOL = 1.3e-6
-MEAN_ABS_DIFF_BOUND = 1.0
-
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 requires_triton = pytest.mark.skipif(
     not torch.cuda.is_available() or nlm_module.nlm_lab_triton is None, reason="CUDA with Triton not available"
@@ -75,11 +68,10 @@ def test_tensor_matches_opencv(case: Case, device: str) -> None:
         search_window_size=case.search_window_size,
     )
 
-    expected = torch.from_numpy(non_local_means(image, **kwargs)).double()
-    actual = non_local_means(torch.from_numpy(image).to(device), **kwargs).cpu().double()
+    expected = torch.from_numpy(non_local_means(image, **kwargs))
+    actual = non_local_means(torch.from_numpy(image).to(device), **kwargs).cpu()
 
-    torch.testing.assert_close(actual, expected, atol=ATOL, rtol=RTOL)
-    assert (actual - expected).abs().mean() <= MEAN_ABS_DIFF_BOUND
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
