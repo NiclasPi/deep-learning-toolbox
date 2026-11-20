@@ -11,8 +11,8 @@ from dltoolbox.images.filters.non_local_means import non_local_means
 # Tolerances of the Triton port against OpenCV's CPU version, calibrated over sizes, noise
 # levels, filter strengths, window sizes, seeds and bright images: the worst observed absolute
 # difference was 9 (needing rtol >= 0.022 at atol 5) and the worst mean absolute difference 0.59.
-ATOL = 5
-RTOL = 0.03
+ATOL = 1e-5
+RTOL = 1.3e-6
 MEAN_ABS_DIFF_BOUND = 1.0
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

@@ -21,19 +21,18 @@ noise but also more detail. ``non_local_means`` documents all parameters and the
 
 Which implementation runs
 -------------------------
-- CUDA tensors use a Triton port of OpenCV's CUDA ``fastNlMeansDenoisingColored`` when Triton is
+- CUDA tensors use a Triton port of OpenCV's CPU ``fastNlMeansDenoisingColored`` when Triton is
   installed. Triton comes with PyTorch's CUDA builds on Linux. The OpenCV packages on PyPI are built
-  without CUDA, so the port is what lets GPU tensors be denoised on the GPU, batch included. On an
-  RTX 4070 SUPER it took about 23 ms per megapixel, against about 200 ms for OpenCV on the CPU.
-  Triton compiles the kernel once per window-size combination, which takes about a second.
+  without CUDA, so the port is what lets GPU tensors be denoised on the GPU, batch included. Triton
+  compiles the kernel once per window-size combination, which takes about a second.
 - Everything else uses OpenCV's CPU function ``cv2.fastNlMeansDenoisingColored``: numpy arrays,
   CPU tensors, CUDA tensors without Triton, and images too small for the port's mirror padding
   (height or width at most ``search_window_size // 2 + template_window_size // 2``). Tensors are
   copied to the CPU, denoised one image at a time, and copied back. numpy arrays must be a single
   image.
 
-The Triton port and OpenCV agree within a tolerance, not bit-exactly. The section on differences
-from OpenCV says by how much and why.
+Both give the same result, so it does not depend on where an image is denoised. The section on how
+the Triton port matches OpenCV explains how.
 
 How color images are denoised
 -----------------------------
@@ -49,118 +48,80 @@ rather than true CIELAB. It still separates lightness from color, which is all t
 This document calls it linear Lab.
 
 Lab values use OpenCV's 8-bit encoding: L is scaled from [0, 100] to [0, 255], and 128 is added to
-a and b so that all three channels fit into uint8.
+a and b so that all three channels fit into uint8. Float32 input is rounded to whole numbers first,
+because OpenCV converts only 8-bit integers.
 
-Differences from OpenCV and why
--------------------------------
-The Triton port follows OpenCV's CUDA kernel, with two deliberate changes to the color conversion:
+How the Triton port matches OpenCV
+----------------------------------
+OpenCV's CPU version computes everything after reading the image in integer arithmetic, and the
+Triton port reproduces each step:
 
-- It uses linear Lab, like OpenCV's CPU version, and unlike OpenCV's CUDA version, which applies
-  the sRGB gamma curve. In OpenCV's names, the CPU version converts with ``COLOR_LBGR2Lab`` (linear
-  BGR, OpenCV's channel order) and the CUDA version with ``COLOR_BGR2Lab``. Linear Lab keeps the
-  port consistent with the OpenCV fallback: with the gamma curve, the two differed by up to 85
-  levels per channel on the 0 to 255 RGB scale.
-- It converts with the floating-point Lab formulas instead of reproducing OpenCV's 8-bit
-  conversions, which use integer arithmetic and lookup tables, bit-exactly. An exact port needs
-  several lookup tables and emulation of OpenCV's float32 rounding. Even then, results would not
-  be identical, because OpenCV's CPU denoiser also computes its weights in integer arithmetic,
-  which the port does not replicate.
+- The Lab conversions are ports of OpenCV's 8-bit ``COLOR_LBGR2Lab`` and ``COLOR_Lab2LBGR``, in
+  ``dltoolbox.images._conversions``. ``COLOR_LBGR2Lab`` means linear BGR to Lab in OpenCV's names.
+- Each patch distance is a sum of squared differences in whole numbers. It is averaged by shifting it
+  right by the next power of two of the patch area, not by dividing by the area.
+- Weights come from OpenCV's table of rounded, fixed-point values of ``exp(-distance / (h^2 * cn))``,
+  where ``cn`` is 1 for L and 2 for a and b. Weights below 0.001 of the largest weight are 0.
+- The weighted sums are divided by the sum of the weights, rounding half up.
 
-As a result, the port's output differs from OpenCV's by 0 to 3 levels per RGB channel on over 99%
-of pixels, and by up to about 10 levels in bright regions. Bright regions differ most because, in
-linear Lab, one step of the 8-bit L channel spans 2 to 3 RGB levels near white, so small rounding
-differences grow there. ``tests/test_non_local_means.py`` defines the accepted tolerances and how
-they were calibrated.
+The port follows OpenCV's CPU version, not its CUDA version, because the CPU version is what runs
+for every other input. OpenCV's CUDA version applies the sRGB gamma curve before converting to Lab
+(``COLOR_BGR2Lab``) and computes its weights in floating point, so its results differ from the CPU
+version's: by up to 85 levels per channel on the 0 to 255 RGB scale from the gamma curve alone.
+
+``tests/image/test_conversions.py`` and ``tests/image/test_non_local_means.py`` compare the port with
+OpenCV.
 
 References
 ----------
 - Algorithm (Buades, Coll and Morel): https://doi.org/10.5201/ipol.2011.bcm_nlm
 - OpenCV denoising API: https://docs.opencv.org/4.13.0/d1/d79/group__photo__denoise.html
-- OpenCV CUDA version, which the Triton port follows:
-  https://github.com/opencv/opencv/blob/5.x/modules/photo/src/denoising.cuda.cpp and
-  https://github.com/opencv/opencv/blob/5.x/modules/photo/src/cuda/nlm.cu
-- OpenCV CPU version: https://github.com/opencv/opencv/blob/5.x/modules/photo/src/denoising.cpp
+- OpenCV CPU version, which the Triton port reproduces:
+  https://github.com/opencv/opencv/blob/5.x/modules/photo/src/denoising.cpp and
+  https://github.com/opencv/opencv/blob/5.x/modules/photo/src/fast_nlmeans_denoising_invoker.hpp
+- OpenCV CUDA version: https://github.com/opencv/opencv/blob/5.x/modules/photo/src/denoising.cuda.cpp
+  and https://github.com/opencv/opencv/blob/5.x/modules/photo/src/cuda/nlm.cu
 - OpenCV fixed-point Lab conversions (``RGB2Lab_b``, ``Lab2RGBinteger``):
   https://github.com/opencv/opencv/blob/5.x/modules/imgproc/src/color_lab.cpp
 """
+
+import functools
+import math
 
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from dltoolbox.images._conversions import lab_to_rgb, rgb_to_lab
+
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra import libdevice
 except ImportError:  # no Triton, e.g. on Windows, macOS or CPU-only PyTorch; tensors then go through OpenCV
     triton = None
 
 
-# RGB (D65) <-> XYZ constants as used by OpenCV's cvtColor
-_RGB_TO_XYZ = ((0.412453, 0.357580, 0.180423), (0.212671, 0.715160, 0.072169), (0.019334, 0.119193, 0.950227))
-_XYZ_TO_RGB = ((3.240479, -1.53715, -0.498535), (-0.969256, 1.875991, 0.041556), (0.055648, -0.204043, 1.057311))
-_WHITE_D65 = (0.950456, 1.0, 1.088754)
-# the conversion matrices with the white point folded in, so they map to and from XYZ / white
-_RGB_TO_XYZ_NORMALIZED = tuple(tuple(c / w for c in row) for row, w in zip(_RGB_TO_XYZ, _WHITE_D65))
-_XYZ_NORMALIZED_TO_RGB = tuple(tuple(c * w for c, w in zip(row, _WHITE_D65)) for row in _XYZ_TO_RGB)
-
-# Lab's f(t): t^(1/3) above _LAB_THRESHOLD, _LAB_SLOPE * t + _LAB_OFFSET below
-_LAB_THRESHOLD = 0.008856
-_LAB_SLOPE = 7.787
-_LAB_OFFSET = 16.0 / 116.0
-_LAB_KAPPA = 903.3
-# the same threshold for the inverse conversion, expressed in L and in f(t)
-_LAB_L_THRESHOLD = _LAB_THRESHOLD * _LAB_KAPPA
-_LAB_F_THRESHOLD = _LAB_SLOPE * _LAB_THRESHOLD + _LAB_OFFSET
-
-# OpenCV's 8-bit Lab encoding: L is scaled from [0, 100] to [0, 255], and a and b are shifted by 128
-_LAB_L_SCALE_8BIT = 255.0 / 100.0
-_LAB_AB_OFFSET_8BIT = 128.0
+def _average_shift(template_window_size: int) -> int:
+    """OpenCV averages a patch distance by shifting it right by this, the next power of two of the patch area."""
+    return (template_window_size * template_window_size - 1).bit_length()
 
 
-def _rgb_to_lab(rgb: torch.Tensor) -> torch.Tensor:
-    """Convert RGB in [0, 255] of shape (B, 3, H, W) to 8-bit Lab like OpenCV's ``COLOR_LRGB2Lab``.
+@functools.lru_cache(maxsize=16)
+def _opencv_weight_table(h: float, channels: int, template_window_size: int, search_window_size: int) -> torch.Tensor:
+    """OpenCV's ``almost_dist2weight`` table of its CPU ``fastNlMeansDenoising``, as int32 on the CPU.
 
-    The RGB values are treated as linear, without sRGB gamma. The Lab values use OpenCV's 8-bit
-    encoding and are returned rounded, as integer-valued float32.
+    OpenCV looks each weight up by the patch distance shifted right by ``_average_shift``. Entry ``i``
+    is ``round(fpm * exp(-i * 2^shift / patch_area / (h^2 * channels)))``, or 0 below ``0.001 * fpm``.
+    The fixed-point multiplier ``fpm`` keeps the weighted sums of a search window within int32.
     """
-    rgb_to_xyz = torch.tensor(_RGB_TO_XYZ_NORMALIZED, device=rgb.device)
-    xyz = torch.einsum("ij,bjhw->bihw", rgb_to_xyz, rgb.float() / 255.0)
-    f = torch.where(xyz > _LAB_THRESHOLD, xyz ** (1.0 / 3.0), _LAB_SLOPE * xyz + _LAB_OFFSET)
-    del xyz
-
-    fx, fy, fz = f.unbind(dim=1)
-    # channel by channel into the output to keep memory low
-    lab = torch.empty_like(f)
-    lab[:, 0] = (116.0 * fy - 16.0) * _LAB_L_SCALE_8BIT
-    lab[:, 1] = 500.0 * (fx - fy) + _LAB_AB_OFFSET_8BIT
-    lab[:, 2] = 200.0 * (fy - fz) + _LAB_AB_OFFSET_8BIT
-    return lab.round_().clamp_(0, 255)
-
-
-def _lab_to_rgb(lab: torch.Tensor) -> torch.Tensor:
-    """Convert 8-bit Lab of shape (B, 3, H, W) to uint8 RGB like OpenCV's ``COLOR_Lab2LRGB``.
-
-    The Lab values are integer-valued float32 in OpenCV's 8-bit encoding. The RGB values are linear,
-    without sRGB gamma, and truncated to uint8 as OpenCV does.
-    """
-    l = lab[:, 0] / _LAB_L_SCALE_8BIT  # noqa: E741
-    a = lab[:, 1] - _LAB_AB_OFFSET_8BIT
-    b = lab[:, 2] - _LAB_AB_OFFSET_8BIT
-
-    is_linear = l <= _LAB_L_THRESHOLD
-    fy = torch.where(is_linear, _LAB_SLOPE * (l / _LAB_KAPPA) + _LAB_OFFSET, (l + 16.0) / 116.0)
-    y = torch.where(is_linear, l / _LAB_KAPPA, fy**3)
-
-    fxz = torch.stack((a / 500.0 + fy, fy - b / 200.0), dim=1)
-    xz = torch.where(fxz <= _LAB_F_THRESHOLD, (fxz - _LAB_OFFSET) / _LAB_SLOPE, fxz**3)
-    del l, a, b, fy, fxz
-    xyz = torch.stack((xz[:, 0], y, xz[:, 1]), dim=1)
-    del xz, y
-
-    rgb = torch.einsum("ij,bjhw->bihw", torch.tensor(_XYZ_NORMALIZED_TO_RGB, device=lab.device), xyz)
-    return rgb.clamp_(0, 1).mul_(255.0).floor_().to(torch.uint8)
+    multiplier = (1 << _average_shift(template_window_size)) / (template_window_size * template_window_size)
+    fixed_point_mult = (2**31 - 1) // (search_window_size * search_window_size * 255)
+    # OpenCV stores h as float, so h^2 * channels is computed in float32
+    h2 = float(np.float32(h) * np.float32(h) * np.float32(channels))
+    size = int(255 * 255 * channels / multiplier + 1)
+    weights = [round(fixed_point_mult * math.exp(-(i * multiplier) / h2)) for i in range(size)]
+    return torch.tensor([w if w >= 0.001 * fixed_point_mult else 0 for w in weights], dtype=torch.int32)
 
 
 # the kernel's tl.constexpr annotations need Triton when the function is defined
@@ -178,10 +139,11 @@ if triton is not None:
         width,
         padded_width,
         padded_plane_size,
-        minus_h2_inv_l,
-        minus_h2_inv_ab,
+        weights_l_ptr,
+        weights_ab_ptr,
         SEARCH_RADIUS: tl.constexpr,
         BLOCK_RADIUS: tl.constexpr,
+        AVERAGE_SHIFT: tl.constexpr,
         TILE_H: tl.constexpr,
         TILE_W: tl.constexpr,
     ):
@@ -190,8 +152,9 @@ if triton is not None:
         Each GPU thread denoises one pixel: it loops over all search-window offsets and keeps the
         running sums in registers, instead of writing full-image buffers per offset. The Lab channels
         are whole numbers in [0, 255], so they are packed into one int32 per pixel (L in bits 0-7, a in
-        8-15, b in 16-23). One load then fetches all three channels, and patch distances are summed
-        exactly in integer arithmetic.
+        8-15, b in 16-23). One load then fetches all three channels. Everything after that is integer
+        arithmetic like OpenCV's CPU version: weights come from ``_opencv_weight_table``, and the
+        weighted sums are divided rounding half up.
         """
         batch = tl.program_id(2).to(tl.int64)
         ys = tl.program_id(1) * TILE_H + tl.arange(0, TILE_H)[:, None]
@@ -199,16 +162,15 @@ if triton is not None:
         mask = (ys < height) & (xs < width)
 
         border: tl.constexpr = SEARCH_RADIUS + BLOCK_RADIUS
-        patch_area: tl.constexpr = (2 * BLOCK_RADIUS + 1) * (2 * BLOCK_RADIUS + 1)
         packed = packed_ptr + batch * padded_plane_size
         # position of each output pixel in the padded image
         center = (ys + border) * padded_width + (xs + border)
 
-        value_l = tl.zeros((TILE_H, TILE_W), dtype=tl.float32)
-        value_a = tl.zeros((TILE_H, TILE_W), dtype=tl.float32)
-        value_b = tl.zeros((TILE_H, TILE_W), dtype=tl.float32)
-        weight_l = tl.zeros((TILE_H, TILE_W), dtype=tl.float32)
-        weight_ab = tl.zeros((TILE_H, TILE_W), dtype=tl.float32)
+        value_l = tl.zeros((TILE_H, TILE_W), dtype=tl.int32)
+        value_a = tl.zeros((TILE_H, TILE_W), dtype=tl.int32)
+        value_b = tl.zeros((TILE_H, TILE_W), dtype=tl.int32)
+        weight_l = tl.zeros((TILE_H, TILE_W), dtype=tl.int32)
+        weight_ab = tl.zeros((TILE_H, TILE_W), dtype=tl.int32)
 
         for offset_y in range(-SEARCH_RADIUS, SEARCH_RADIUS + 1):
             for offset_x in range(-SEARCH_RADIUS, SEARCH_RADIUS + 1):
@@ -227,21 +189,20 @@ if triton is not None:
                         dist_ab += diff_a * diff_a + diff_b * diff_b
                         if patch_y == 0 and patch_x == 0:
                             neighbor_value = q
-                # -1 / (h^2 * cn) is folded into minus_h2_inv_l and minus_h2_inv_ab
-                w_l = tl.exp(dist_l.to(tl.float32) / patch_area * minus_h2_inv_l)
-                w_ab = tl.exp(dist_ab.to(tl.float32) / patch_area * minus_h2_inv_ab)
+                w_l = tl.load(weights_l_ptr + (dist_l >> AVERAGE_SHIFT))
+                w_ab = tl.load(weights_ab_ptr + (dist_ab >> AVERAGE_SHIFT))
                 weight_l += w_l
                 weight_ab += w_ab
-                value_l += w_l * (neighbor_value & 255).to(tl.float32)
-                value_a += w_ab * ((neighbor_value >> 8) & 255).to(tl.float32)
-                value_b += w_ab * (neighbor_value >> 16).to(tl.float32)
+                value_l += w_l * (neighbor_value & 255)
+                value_a += w_ab * ((neighbor_value >> 8) & 255)
+                value_b += w_ab * (neighbor_value >> 16)
 
         plane_size = height * width
         out = out_ptr + batch * 3 * plane_size + ys * width + xs
-        # rint rounds half to even like torch.round
-        tl.store(out, tl.clamp(libdevice.rint(value_l / weight_l), 0.0, 255.0), mask=mask)
-        tl.store(out + plane_size, tl.clamp(libdevice.rint(value_a / weight_ab), 0.0, 255.0), mask=mask)
-        tl.store(out + 2 * plane_size, tl.clamp(libdevice.rint(value_b / weight_ab), 0.0, 255.0), mask=mask)
+        # the weighted mean of values in [0, 255] stays in [0, 255]; int64 avoids overflow when rounding
+        tl.store(out, ((value_l.to(tl.int64) + weight_l // 2) // weight_l).to(tl.float32), mask=mask)
+        tl.store(out + plane_size, ((value_a.to(tl.int64) + weight_ab // 2) // weight_ab).to(tl.float32), mask=mask)
+        tl.store(out + 2 * plane_size, ((value_b.to(tl.int64) + weight_ab // 2) // weight_ab).to(tl.float32), mask=mask)
 
     def nlm_lab_triton(
         lab: torch.Tensor, *, h_lightness: float, h_color: float, template_window_size: int, search_window_size: int
@@ -265,6 +226,9 @@ if triton is not None:
         packed = (padded[:, 0] | (padded[:, 1] << 8) | (padded[:, 2] << 16)).contiguous()
         del padded
         out = torch.empty((n, 3, height, width), dtype=torch.float32, device=lab.device)
+        # L is one channel, a and b are denoised together as two
+        weights_l = _opencv_weight_table(h_lightness, 1, template_window_size, search_window_size).to(lab.device)
+        weights_ab = _opencv_weight_table(h_color, 2, template_window_size, search_window_size).to(lab.device)
 
         grid = (triton.cdiv(width, _TILE_W), triton.cdiv(height, _TILE_H), n)
         _nlm_lab_kernel[grid](
@@ -274,10 +238,11 @@ if triton is not None:
             width,
             packed.shape[-1],
             packed.shape[-2] * packed.shape[-1],
-            -1.0 / (h_lightness * h_lightness),
-            -1.0 / (h_color * h_color * 2),
+            weights_l,
+            weights_ab,
             SEARCH_RADIUS=search_radius,
             BLOCK_RADIUS=block_radius,
+            AVERAGE_SHIFT=_average_shift(template_window_size),
             TILE_H=_TILE_H,
             TILE_W=_TILE_W,
             num_warps=_NUM_WARPS,
@@ -309,14 +274,13 @@ def non_local_means(
     """Denoise 8-bit RGB images with non-local means, as OpenCV's ``fastNlMeansDenoisingColored`` does.
 
     CUDA tensors are denoised by a Triton port of it when Triton is installed, and everything else by
-    OpenCV on the CPU. The two agree within a tolerance, not bit-exactly. The module docstring explains
-    when each runs, the algorithm, the color handling and the differences.
+    OpenCV on the CPU. Both give the same result. The module docstring explains when each runs, the
+    algorithm, the color handling and how the port matches OpenCV.
 
     Args:
         image: RGB image of shape (3, H, W), either uint8 or float32 with values in [0, 255]. Tensors
             may also be a batch of shape (B, 3, H, W); numpy arrays must be a single image. Float32
-            results are rounded to whole numbers like uint8 results, and OpenCV rounds float32 input
-            to whole numbers first.
+            input is rounded to whole numbers first, so its result is whole numbers as float32.
         h: Filter strength on the same scale as OpenCV's ``h`` and ``hColor``: one number for both
             lightness (L) and color (ab), or a tuple ``(h_lightness, h_color)``. Must be positive.
             Bigger values remove more noise but also more detail. For color, OpenCV suggests 10 as
@@ -384,7 +348,7 @@ def non_local_means(
     # the Triton port mirrors the image by this many pixels, which needs a larger image
     border = search_window_size // 2 + template_window_size // 2
     if image.is_cuda and nlm_lab_triton is not None and min(image.shape[-2:]) > border:
-        dst = _lab_to_rgb(nlm_lab_triton(_rgb_to_lab(batch), **kwargs)).to(image.dtype)
+        dst = lab_to_rgb(nlm_lab_triton(rgb_to_lab(batch), **kwargs)).to(image.dtype)
     else:
         cpu_batch = batch.detach().cpu()
         if cpu_batch.is_floating_point():
