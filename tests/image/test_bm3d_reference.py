@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import torch
 
+from dltoolbox.images.filters import _bm3d_ops
 from dltoolbox.images.filters._bm3d_constants import (
     kaiser_window,
     pad_symmetric,
@@ -95,6 +96,18 @@ def group_lists(indices: torch.Tensor) -> list[list[int]]:
 def test_block_match_matches_brute_force(case: MatchCase) -> None:
     canvas = canvas_for(case)
     # a threshold within the range of the SSDs, so that the threshold decides
+    threshold = 64 * 4000.0
+
+    indices = match(canvas, case, threshold)
+
+    for b in range(case.batch):
+        assert group_lists(indices[b]) == brute_force_groups(canvas[b].double().numpy(), case, threshold)
+
+
+@pytest.mark.parametrize("case", MATCH_CASES, ids=str)
+def test_block_match_in_smallest_chunks_matches_brute_force(case: MatchCase, monkeypatch) -> None:
+    monkeypatch.setattr(_bm3d_ops, "_CANDIDATE_ELEMENTS_PER_CHUNK", 1)
+    canvas = canvas_for(case)
     threshold = 64 * 4000.0
 
     indices = match(canvas, case, threshold)

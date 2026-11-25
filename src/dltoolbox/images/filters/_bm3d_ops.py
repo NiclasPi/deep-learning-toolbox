@@ -20,7 +20,6 @@ from dltoolbox.images.filters._bm3d_constants import (
     haar_inverse,
     reference_positions,
     sequential_sum,
-    ssd_rows_then_total,
     transform_2d,
 )
 
@@ -34,7 +33,7 @@ _FIXED_POINT_SCALE = 2.0**32
 _INT64_MAX = torch.iinfo(torch.int64).max
 # position bits of a selection key; canvas positions must fit
 _POSITION_MASK = (1 << 31) - 1
-# upper bound on the float32 candidate patches gathered at once while block matching
+# upper bound on the elements of each intermediate tensor of block matching
 _CANDIDATE_ELEMENTS_PER_CHUNK = 1 << 24
 # upper bound on the groups filtered at once
 _GROUPS_PER_CHUNK = 2048
@@ -105,8 +104,9 @@ def bm3d_block_match(
     k = patch_size
     rows = reference_positions(height - 2 * margin, margin, k, step)
     cols = reference_positions(width - 2 * margin, margin, k, step)
+    cols_t = torch.tensor(cols, device=device)
     ref_y = torch.tensor(rows, device=device).repeat_interleave(len(cols))
-    ref_x = torch.tensor(cols, device=device).repeat(len(rows))
+    ref_x = cols_t.repeat(len(rows))
     radius = search_size // 2
     offsets = torch.arange(-radius, radius + 1, device=device)
     # candidates in raster order of the search window
@@ -115,7 +115,8 @@ def bm3d_block_match(
     is_reference = (dy == 0) & (dx == 0)
     not_reference_bit = (~is_reference).to(torch.int64) << 31
 
-    patches = luma.unfold(1, k, 1).unfold(2, k, 1)  # (B, H' - k + 1, W' - k + 1, k, k) view
+    # zeros outside the canvas; the candidates that read them are not valid
+    padded = torch.nn.functional.pad(luma, (radius,) * 4)
     last_y, last_x = height - k, width - k
     threshold_f32 = torch.tensor(threshold, dtype=torch.float32, device=device)
     group_size_of = _floor_power_of_two_table(max_group, device)
@@ -123,14 +124,19 @@ def bm3d_block_match(
     slots = torch.arange(take, device=device)
 
     out = torch.full((batch, len(ref_y), max_group), -1, dtype=torch.int32, device=device)
-    chunk = max(1, _CANDIDATE_ELEMENTS_PER_CHUNK // (batch * len(dy) * k * k))
-    for start in range(0, len(ref_y), chunk):
-        ry, rx = ref_y[start : start + chunk], ref_x[start : start + chunk]
+    # bounds the SSDs of a band, B * rows * cols * side^2, and one offset row of it in _band_ssd, B * side * span * W'
+    by_candidates = _CANDIDATE_ELEMENTS_PER_CHUNK // (batch * len(cols) * len(dy))
+    by_span = (_CANDIDATE_ELEMENTS_PER_CHUNK // (batch * len(offsets) * width) - k) // step + 1
+    rows_per_band = max(1, min(by_candidates, by_span))
+    for row_start in range(0, len(rows), rows_per_band):
+        band = rows[row_start : row_start + rows_per_band]
+        start, end = row_start * len(cols), (row_start + len(band)) * len(cols)
+        ry, rx = ref_y[start:end], ref_x[start:end]
         cy, cx = ry[:, None] + dy, rx[:, None] + dx
         valid = (cy >= 0) & (cy <= last_y) & (cx >= 0) & (cx <= last_x)
         cy, cx = cy.clamp(0, last_y), cx.clamp(0, last_x)
 
-        ssd = ssd_rows_then_total(patches[:, cy, cx], patches[:, ry, rx].unsqueeze(2)).contiguous()
+        ssd = _band_ssd(luma, padded, band, cols_t, k, radius).flatten(1, 2).contiguous()  # (B, R_band, O)
         within = ssd < threshold_f32 if strict else ssd <= threshold_f32
         match = (within & valid) | is_reference
         keys = (ssd.view(torch.int32).to(torch.int64) << 32) | not_reference_bit | (cy * width + cx)
@@ -139,8 +145,52 @@ def bm3d_block_match(
         group_size = group_size_of[match.sum(-1).clamp(max=max_group)]
         best = keys.topk(take, dim=-1, largest=False, sorted=True).values
         positions = torch.where(slots < group_size[..., None], best & _POSITION_MASK, -1)
-        out[:, start : start + chunk, :take] = positions.to(torch.int32)
+        out[:, start:end, :take] = positions.to(torch.int32)
     return out
+
+
+def _band_ssd(
+    luma: torch.Tensor, padded: torch.Tensor, band: list[int], cols: torch.Tensor, k: int, radius: int
+) -> torch.Tensor:
+    """SSD of the reference blocks at rows ``band`` and columns ``cols`` with every candidate of their search windows.
+
+    Computed per search offset on the canvas rows the band covers, and only at the reference positions:
+    summing k shifted columns, then k shifted rows, adds the same values in the same order as
+    ``ssd_rows_then_total`` on the gathered patches, so the result has the same bits.
+
+    Args:
+        luma: Float32 luminance canvas of shape (B, H', W').
+        padded: ``luma`` zero padded by ``radius`` on each side.
+        band: Consecutive reference rows, increasing.
+        cols: Reference columns, int64 on ``luma``'s device.
+        k: Block size.
+        radius: Search radius; the window has ``2 * radius + 1`` offsets per axis.
+
+    Returns:
+        Float32 tensor of shape (B, len(band), len(cols), (2 * radius + 1)^2), offsets in raster order of the
+        search window. Values of candidates outside the canvas are meaningless.
+    """
+    batch, _, width = luma.shape
+    side = 2 * radius + 1
+    top, bottom = band[0], band[-1] + k
+    span = bottom - top
+    band_rows = torch.tensor(band, device=luma.device) - top
+    references = luma[:, None, None, top:bottom]  # (B, 1, 1, span, W')
+    # windows[b, i, j] is the canvas rows [top, bottom) shifted by (i - radius, j - radius)
+    windows = padded[:, top : bottom + 2 * radius].unfold(1, span, 1).unfold(2, width, 1)  # (B, side, side, span, W')
+    dy_per_chunk = max(1, _CANDIDATE_ELEMENTS_PER_CHUNK // (batch * side * span * width))
+    parts = []
+    for i in range(0, side, dy_per_chunk):
+        diff = windows[:, i : i + dy_per_chunk] - references
+        squared = diff * diff
+        row_sums = squared[..., cols]
+        for t in range(1, k):
+            row_sums = row_sums + squared[..., cols + t]
+        total = row_sums[..., band_rows, :]
+        for s in range(1, k):
+            total = total + row_sums[..., band_rows + s, :]
+        parts.append(total)  # (B, n, side, len(band), len(cols))
+    return torch.cat(parts, dim=1).flatten(1, 2).permute(0, 2, 3, 1)
 
 
 @bm3d_block_match.register_fake
