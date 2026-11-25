@@ -1,4 +1,4 @@
-"""Custom torch ops for image filters, with optional CUDA kernels (see :mod:`dltoolbox._custom_ops`).
+"""Custom torch ops for image filters, with optional CUDA kernels (see :mod:`dltoolbox.custom_ops`).
 
 ``placeholder_scale`` is a stand-in that exercises this plumbing until the first real filter op
 replaces it.
@@ -6,7 +6,7 @@ replaces it.
 
 import torch
 
-from dltoolbox._custom_ops import custom_op
+from dltoolbox.custom_ops import custom_op
 
 
 @custom_op("placeholder_scale")
