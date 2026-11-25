@@ -15,7 +15,9 @@ authors = [
   { name = "Niclas Pillath", email = "npillath@stimlabs.dev" }
 ]
 requires-python = ">=3.12"
-dependencies = ["torch>=2.10.0"]
+# Linux-only package, but as a workspace member it is resolved for every environment in dltoolbox's
+# lock, and torch>=2.10 has no macOS x86_64 wheels
+dependencies = ["torch>=2.10.0; sys_platform == 'linux'"]
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"
