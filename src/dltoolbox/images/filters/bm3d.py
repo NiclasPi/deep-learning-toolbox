@@ -1,17 +1,114 @@
 """C-BM3D denoising for 8-bit RGB images as PyTorch tensors.
 
+C-BM3D removes additive white Gaussian noise. For each 8x8 block of the image, it finds similar blocks
+nearby (block matching), stacks them into a group, filters the group jointly in a 3D transform domain
+(collaborative filtering), and returns the filtered blocks to their places, averaging where they
+overlap (aggregation). This runs twice: step 1 hard-thresholds the transform coefficients and gives a
+basic estimate; step 2 matches blocks again on the basic estimate and Wiener-filters the noisy groups
+with the basic estimate as pilot.
+
 Call ``bm3d`` with an RGB image of shape (3, H, W) or a batch of shape (B, 3, H, W), either uint8 or
-float32 with values in [0, 255], and the standard deviation of its additive white Gaussian noise on
-the same scale. The result has the same shape, dtype and device as the input::
+float32 with values in [0, 255], and the standard deviation of the noise on the same scale, either one
+number or one per RGB channel. The result has the same shape, dtype and device as the input::
 
     import torch
     from dltoolbox.images.filters.bm3d import bm3d
 
     images = torch.randint(0, 256, (8, 3, 256, 256), dtype=torch.uint8, device="cuda")
     denoised = bm3d(images, sigma=25.0)
+    denoised = bm3d(images, sigma=(25.0, 20.0, 30.0), border="symmetric", deterministic=True)
 
-The algorithm is C-BM3D (Dabov et al., ICIP 2007) with the Normal Profile for sigma <= 40 of BM3D
-(Dabov et al., IEEE TIP 2007, Table I), used for every sigma.
+How color images are denoised
+-----------------------------
+The image is converted to the opponent color space of [TIP] eq. (13): a luminance Y = (R + G + B) / 3
+and two chrominances U and V. Block matching runs on Y only, and U and V reuse Y's groups ([ICIP]'s
+grouping constraint): Y has the highest signal-to-noise ratio, so its groups are the most reliable.
+Each channel's noise standard deviation follows from the RGB ones as ``sqrt(sum_j A[c, j]^2 * sigma_j^2)``,
+which is ``sigma / sqrt(3)`` for equal noise in R, G and B.
+
+Parameters
+----------
+``bm3d`` uses the Normal Profile for sigma <= 40 of [TIP] Table I for every sigma:
+
+====================  ===============  ===============
+Parameter             Step 1           Step 2
+====================  ===============  ===============
+Block size            8 x 8            8 x 8
+2D transform          Bior1.5          DCT
+1D transform          Haar             Haar
+Max blocks per group  16               32
+Reference block step  3 pixels         3 pixels
+Search window         39 x 39          39 x 39
+Match threshold       SSD / 64 <= 2500 SSD / 64 < 400
+Shrinkage             hard, 2.7 sigma  Wiener
+Kaiser window beta    2.0              2.0
+====================  ===============  ===============
+
+Above sigma = 40 the quality drops, because the profile [TIP] uses there is not implemented (see
+"Possible extensions").
+
+Borders
+-------
+- ``border="clip"`` (default) clips the search windows to the image, so blocks near the border have fewer
+  candidates to match.
+- ``border="symmetric"`` pads the image symmetrically by half the search window (19 pixels, repeating the
+  edge pixel), so every search window has full size. Reference blocks still lie in the image, and the
+  estimates of the padding are discarded.
+
+Which implementation runs
+-------------------------
+- CUDA tensors run the CUDA kernels of the optional ``dltoolbox-kernels`` package (``kernels`` extra) when
+  it is installed and loaded; ``dltoolbox.custom_ops.load_kernels()`` tells whether it is.
+- Everything else runs the PyTorch reference implementation on the tensor's device: CPU tensors, CUDA
+  tensors without the kernels, and other devices. On CUDA it is more than 100 times slower than the fast
+  kernels; ``kernels/docs/bm3d.md`` lists timings.
+
+Exact and fast kernels
+----------------------
+- The reference rounds every operation in a fixed order, so it gives the same bits on every device and
+  in every run.
+- ``deterministic=True`` runs the exact CUDA kernels, which give the same bits as the reference: a CUDA
+  result equals the CPU result bit for bit.
+- ``deterministic=False`` (default) runs the fast CUDA kernels, about 1.5 times faster. They let the
+  compiler fuse multiplications and additions, which rounds differently. Because block matching compares
+  distances, a rounding difference can occasionally change a group, so results differ from the exact ones
+  slightly and locally. The tests require a PSNR of at least 45 dB between fast and exact results and a
+  PSNR against the clean image within 0.02 dB of the exact one; on synthetic test images the fast and exact
+  results agree to more than 100 dB.
+
+Deviations from the papers
+--------------------------
+- The block distance is computed on the pixels of Y ([TIP]'s lambda_2D = 0), as [IPOL] does. [TIP]
+  computes it on Bior1.5 coefficients, which differs because Bior1.5 is not orthonormal.
+- The opponent matrix is [TIP]'s eq. (13); [ICIP] eq. (1) prints its second row without the minus sign.
+- The step 1 weight is ``1 / N_har`` without [TIP] eq. (10)'s ``1 / sigma^2``: the factor is constant per
+  channel and cancels, because each channel is aggregated separately.
+- The step 2 weight is ``1 / max(||W||^2, 1)`` instead of [TIP] eq. (11)'s ``sigma^-2 ||W||^-2``. The
+  guard bounds the weight of groups with almost no signal, e.g. the chrominance of gray regions, like
+  eq. (10)'s guard ``N_har >= 1``.
+- Groups are ordered by distance, with the reference block first among equal distances and then by
+  position, and keep the largest power of two of matches up to the maximum ([TIP] section IV-B). The
+  reference block always matches.
+- The papers don't specify the border handling; both modes above are this implementation's.
+
+Possible extensions
+-------------------
+- Walsh-Hadamard as 1D transform: [IPOL] section 4.3 measured it slightly better than Haar. It costs the
+  same, and in the kernels it is the Haar butterfly with every lane active at every level.
+- [TIP]'s Normal Profile for sigma > 40: 12 x 12 DCT blocks in step 1, 11 x 11 in step 2, distances on
+  hard-thresholded coefficients (lambda_2D = 2), lambda_3D = 2.8 and steps of 4 and 6 pixels. The kernels
+  support 8 x 8 blocks only.
+- Grayscale input, i.e. BM3D on a single channel.
+- Checking the PSNR against the papers' tables (Lena, Peppers, House, Kodak) once test images are available.
+
+References
+----------
+- [TIP] K. Dabov, A. Foi, V. Katkovnik, K. Egiazarian, "Image denoising by sparse 3D transform-domain
+  collaborative filtering", IEEE Trans. Image Process. 16(8), 2007, https://doi.org/10.1109/TIP.2007.901238
+- [ICIP] K. Dabov, A. Foi, V. Katkovnik, K. Egiazarian, "Color image denoising via sparse 3D collaborative
+  filtering with grouping constraint in luminance-chrominance space", IEEE ICIP 2007.
+- [IPOL] M. Lebrun, "An analysis and implementation of the BM3D image denoising method", Image Processing
+  On Line 2, 2012, https://doi.org/10.5201/ipol.2012.l-bm3d
 """
 
 from typing import Literal
@@ -137,6 +234,9 @@ def bm3d(
     deterministic: bool = False,
 ) -> torch.Tensor:
     """Denoise RGB images with C-BM3D.
+
+    The module docstring explains the algorithm, its parameters, which implementation runs, and how the
+    result differs from the papers.
 
     Args:
         image: RGB image of shape (3, H, W) or batch of shape (B, 3, H, W), either uint8 or float32 with
