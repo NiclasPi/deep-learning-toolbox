@@ -17,7 +17,7 @@ from dltoolbox.images.filters._bm3d_constants import (
     to_float32_tensor,
     transform_matrices,
 )
-from dltoolbox.images.filters._bm3d_ops import bm3d_block_match, bm3d_hard_threshold
+from dltoolbox.images.filters._bm3d_ops import bm3d_block_match, bm3d_hard_threshold, bm3d_wiener
 from dltoolbox.images.filters.bm3d import _mix_channels
 
 requires_kernels = pytest.mark.skipif(
@@ -168,7 +168,8 @@ class FilterCase:
     margin: int
     sigma: float
     batch: int = 1
-    max_group: int = 16
+    # None: the profile's group size of each step, 16 for hard thresholding and 32 for Wiener filtering
+    max_group: int | None = None
 
 
 FILTER_CASES = [
@@ -179,6 +180,7 @@ FILTER_CASES = [
     FilterCase(37, 53, margin=19, sigma=25.0, batch=3),
     FilterCase(64, 64, margin=0, sigma=40.0, batch=3),
     FilterCase(64, 64, margin=19, sigma=25.0, max_group=32),
+    FilterCase(64, 64, margin=0, sigma=25.0, max_group=16),
 ]
 
 
@@ -214,8 +216,9 @@ def hard_inputs(case: FilterCase) -> FilterInputs:
     yuv = _mix_channels(rgb, to_float32_tensor(OPPONENT_MATRIX, "cpu"))
     noisy = pad_symmetric(yuv, case.margin) if case.margin else yuv
     hard = NORMAL_PROFILE.hard
+    max_group = case.max_group or hard.max_group
     indices = bm3d_block_match(
-        noisy[:, 0].contiguous(), case.margin, PATCH, STEP, SEARCH, case.max_group, hard.threshold * 64, False, True
+        noisy[:, 0].contiguous(), case.margin, PATCH, STEP, SEARCH, max_group, hard.threshold * 64, False, True
     )
     forward, inverse = transform_matrices(hard.transform, PATCH)
     matrices = [to_float32_tensor(m, "cpu") for m in (forward, inverse, kaiser_window(PATCH, hard.kaiser_beta))]
@@ -292,3 +295,83 @@ def test_hard_threshold_rejects_unsupported_input(change, match_error: str) -> N
 
     with pytest.raises(RuntimeError, match=match_error):
         torch.ops.dltoolbox.bm3d_hard_threshold.default(*args, True)
+
+
+@dataclass(frozen=True)
+class WienerInputs:
+    """CPU tensors of one Wiener case: noisy and basic YUV canvases, groups, matrices and per-channel variances."""
+
+    noisy: torch.Tensor
+    basic: torch.Tensor
+    indices: torch.Tensor
+    transform: torch.Tensor
+    inverse: torch.Tensor
+    kaiser: torch.Tensor
+    variances: tuple[float, float, float]
+
+    def args(self, device: str) -> tuple:
+        tensors = (self.noisy, self.basic, self.indices, self.transform, self.inverse, self.kaiser)
+        return (*(t.to(device) for t in tensors), *self.variances)
+
+
+@functools.cache
+def wiener_inputs(case: FilterCase) -> WienerInputs:
+    """The reference basic estimate of the case, cropped and re-padded like bm3d() does, grouped by step 2 matching."""
+    basic = hard_reference(case)
+    if case.margin:
+        basic = pad_symmetric(inner(basic, case.margin), case.margin).contiguous()
+    wiener = NORMAL_PROFILE.wiener
+    max_group = case.max_group or wiener.max_group
+    indices = bm3d_block_match(
+        basic[:, 0].contiguous(), case.margin, PATCH, STEP, SEARCH, max_group, wiener.threshold * 64, True, True
+    )
+    forward, inverse = transform_matrices(wiener.transform, PATCH)
+    matrices = [to_float32_tensor(m, "cpu") for m in (forward, inverse, kaiser_window(PATCH, wiener.kaiser_beta))]
+    variances = tuple(s * s for s in channel_sigmas((case.sigma,) * 3))
+    return WienerInputs(hard_inputs(case).noisy, basic, indices, *matrices, variances)
+
+
+@functools.cache
+def wiener_reference(case: FilterCase) -> torch.Tensor:
+    return bm3d_wiener(*wiener_inputs(case).args("cpu"), True)
+
+
+@pytest.mark.parametrize("case", FILTER_CASES, ids=str)
+def test_exact_wiener_equals_reference(case: FilterCase) -> None:
+    out = bm3d_wiener(*wiener_inputs(case).args("cuda"), True).cpu()
+
+    torch.testing.assert_close(out, wiener_reference(case), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("case", FILTER_CASES, ids=str)
+def test_fast_wiener_is_close_to_reference(case: FilterCase) -> None:
+    out = bm3d_wiener(*wiener_inputs(case).args("cuda"), False).cpu()
+
+    difference = (out - wiener_reference(case)).abs()
+    assert difference.max() <= 0.01
+    assert difference.mean() <= 1e-4
+
+
+@pytest.mark.parametrize("case", FILTER_CASES[:2], ids=str)
+def test_exact_wiener_without_noise_is_identity(case: FilterCase) -> None:
+    inputs = wiener_inputs(case)
+    noisy = inputs.noisy.cuda()
+
+    # basic = noisy and a negligible variance give W = 1 without dividing 0 by 0 where a coefficient vanishes
+    out = bm3d_wiener(noisy, noisy, *inputs.args("cuda")[2:6], 1e-20, 1e-20, 1e-20, True).cpu()
+
+    torch.testing.assert_close(inner(out, case.margin), inner(inputs.noisy, case.margin), atol=1e-3, rtol=0)
+
+
+@requires_opcheck
+def test_wiener_passes_opcheck() -> None:
+    torch.library.opcheck(
+        torch.ops.dltoolbox.bm3d_wiener.default, (*wiener_inputs(FILTER_CASES[0]).args("cuda"), False)
+    )
+
+
+def test_wiener_rejects_basic_of_another_shape() -> None:
+    args = wiener_inputs(FILTER_CASES[0]).args("cuda")
+
+    with pytest.raises(RuntimeError, match="basic must have the shape of noisy"):
+        torch.ops.dltoolbox.bm3d_wiener.default(args[0], args[1][..., :-1], *args[2:], True)

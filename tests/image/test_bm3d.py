@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import numpy as np
 import pytest
 import torch
@@ -47,17 +49,57 @@ def test_both_steps_reduce_noise(border: str) -> None:
     assert psnr(final[0], clean) >= psnr(basic[0], clean)
 
 
-@requires_cuda
-@pytest.mark.parametrize("border", BORDERS)
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
-def test_cpu_and_cuda_are_bit_identical(dtype: torch.dtype, border: str) -> None:
-    noisy = noisy_image(clean_image(37, 53), 20.0)
-    image = to_uint8(noisy) if dtype == torch.uint8 else noisy
+@dataclass(frozen=True)
+class DeviceCase:
+    height: int
+    width: int
+    dtype: torch.dtype
+    border: str
+    sigma: float | tuple[float, float, float]
+    batch: int = 1
 
-    on_cpu = bm3d(image, 20.0, border=border, deterministic=True)
-    on_cuda = bm3d(image.cuda(), 20.0, border=border, deterministic=True).cpu()
+
+DEVICE_CASES = [
+    DeviceCase(37, 53, torch.uint8, "clip", 20.0),
+    DeviceCase(37, 53, torch.float32, "symmetric", 20.0),
+    DeviceCase(37, 53, torch.uint8, "symmetric", (15.0, 10.0, 20.0), batch=3),
+    DeviceCase(96, 128, torch.float32, "clip", 20.0, batch=3),
+    DeviceCase(96, 128, torch.uint8, "symmetric", (25.0, 20.0, 30.0)),
+    DeviceCase(96, 128, torch.float32, "clip", (5.0, 10.0, 15.0)),
+]
+
+
+# Tests: the reference on the CPU and CUDA give the same bits; with dltoolbox-kernels loaded, CUDA runs the
+# exact kernels, otherwise the reference.
+# Covered by: running this file with and without DLTOOLBOX_DISABLE_KERNELS=1.
+@requires_cuda
+@pytest.mark.parametrize("case", DEVICE_CASES, ids=str)
+def test_cpu_and_cuda_are_bit_identical(case: DeviceCase) -> None:
+    sigma = case.sigma if isinstance(case.sigma, float) else max(case.sigma)
+    clean = clean_image(case.height, case.width)
+    noisy = torch.stack([noisy_image(clean, sigma, seed=seed) for seed in range(case.batch)])
+    image = to_uint8(noisy) if case.dtype == torch.uint8 else noisy
+    image = image if case.batch > 1 else image[0]
+
+    on_cpu = bm3d(image, case.sigma, border=case.border, deterministic=True)
+    on_cuda = bm3d(image.cuda(), case.sigma, border=case.border, deterministic=True).cpu()
 
     torch.testing.assert_close(on_cuda, on_cpu, atol=0, rtol=0)
+
+
+@requires_cuda
+@pytest.mark.parametrize("border", BORDERS)
+def test_fast_is_close_to_exact(border: str) -> None:
+    clean = clean_image(128, 128)
+    noisy = torch.stack([noisy_image(clean, 25.0, seed=seed) for seed in range(2)]).cuda()
+
+    exact = bm3d(noisy, 25.0, border=border, deterministic=True)
+    fast = bm3d(noisy, 25.0, border=border)
+
+    # PSNR(fast, exact) >= 45 dB, as a bound on the MSE, which is 0 where both run the reference
+    assert ((fast.double() - exact.double()) ** 2).mean() <= 255**2 * 10**-4.5
+    for f, e in zip(fast, exact):
+        assert abs(psnr(f, clean) - psnr(e, clean)) <= 0.02
 
 
 @pytest.mark.parametrize("device", DEVICES)

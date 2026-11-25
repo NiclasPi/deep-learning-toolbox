@@ -108,9 +108,41 @@ Tensor bm3d_hard_threshold_cuda(const Tensor& noisy, const Tensor& indices, cons
   return out;
 }
 
+Tensor bm3d_wiener_cuda(const Tensor& noisy, const Tensor& basic, const Tensor& indices, const Tensor& transform,
+                        const Tensor& inverse, const Tensor& kaiser, double sigma2_y, double sigma2_u, double sigma2_v,
+                        bool exact) {
+  const int64_t max_group = check_filter_inputs("bm3d_wiener", noisy, indices, transform, inverse, kaiser);
+  check_canvas(basic, noisy, "basic");
+  STD_TORCH_CHECK(basic.dim() == 4 && basic.size(0) == noisy.size(0) && basic.size(1) == noisy.size(1) &&
+                      basic.size(2) == noisy.size(2) && basic.size(3) == noisy.size(3),
+                  "bm3d_wiener: basic must have the shape of noisy");
+
+  const torch::stable::accelerator::DeviceGuard guard(noisy.get_device_index());
+  const Tensor src = torch::stable::contiguous(noisy);
+  const Tensor pilot = torch::stable::contiguous(basic);
+  const Tensor groups = torch::stable::contiguous(indices);
+  const Tensor forward_m = torch::stable::contiguous(transform);
+  const Tensor inverse_m = torch::stable::contiguous(inverse);
+  const Tensor window = torch::stable::contiguous(kaiser);
+  const std::vector<int64_t> shape{src.size(0), src.size(1), src.size(2), src.size(3)};
+  Tensor numerator = torch::stable::new_zeros(src, shape, ScalarType::Long);
+  Tensor denominator = torch::stable::new_zeros(src, shape, ScalarType::Long);
+  Tensor out = torch::stable::new_empty(src, shape);
+
+  const char* error = launch_bm3d_wiener(
+      src.const_data_ptr<float>(), pilot.const_data_ptr<float>(), groups.const_data_ptr<int32_t>(),
+      numerator.mutable_data_ptr<int64_t>(), denominator.mutable_data_ptr<int64_t>(), out.mutable_data_ptr<float>(),
+      src.size(0), src.size(2), src.size(3), groups.size(1), max_group, forward_m.const_data_ptr<float>(),
+      inverse_m.const_data_ptr<float>(), window.const_data_ptr<float>(), static_cast<float>(sigma2_y),
+      static_cast<float>(sigma2_u), static_cast<float>(sigma2_v), exact, current_stream(src));
+  STD_TORCH_CHECK(error == nullptr, error);
+  return out;
+}
+
 }  // namespace
 
 STABLE_TORCH_LIBRARY_IMPL(dltoolbox, CUDA, m) {
   m.impl("bm3d_block_match", TORCH_BOX(&bm3d_block_match_cuda));
   m.impl("bm3d_hard_threshold", TORCH_BOX(&bm3d_hard_threshold_cuda));
+  m.impl("bm3d_wiener", TORCH_BOX(&bm3d_wiener_cuda));
 }
