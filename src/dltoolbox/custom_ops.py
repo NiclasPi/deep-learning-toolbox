@@ -1,11 +1,9 @@
 """Shared setup for dltoolbox's custom torch ops and the optional CUDA kernels behind them.
 
 Define an op by decorating its pure-PyTorch reference implementation with :func:`custom_op`. The
-reference runs on every device. When ``dltoolbox-kernels`` is installed (``kernels`` extra), this
-module imports it, which registers CUDA implementations for ops in the ``dltoolbox`` namespace, and
-the dispatcher then runs those for CUDA tensors instead of the reference. Setting the environment
-variable ``DLTOOLBOX_DISABLE_KERNELS=1`` before the first import skips the kernels, e.g. to compare
-results against the reference.
+reference runs on every device. When ``dltoolbox-kernels`` is installed (``kernels`` extra), importing
+this module loads it through :func:`load_kernels`, which registers CUDA implementations for ops in the
+``dltoolbox`` namespace, and the dispatcher then runs those for CUDA tensors instead of the reference.
 
 Example::
 
@@ -24,11 +22,24 @@ from typing import Callable
 
 import torch
 
-NAMESPACE = "dltoolbox"
+_NAMESPACE = "dltoolbox"
 
 
-def _load_kernels() -> bool:
-    """Import ``dltoolbox-kernels`` unless ``DLTOOLBOX_DISABLE_KERNELS=1``, and return whether it was imported."""
+@functools.cache
+def load_kernels() -> bool:
+    """Load the CUDA kernels from ``dltoolbox-kernels`` if it is installed, and return whether they are loaded.
+
+    Importing this module calls it, and later calls return that first result: once loaded, the kernels
+    stay registered for the rest of the process. Setting the environment variable
+    ``DLTOOLBOX_DISABLE_KERNELS=1`` before the first call skips them, so CUDA tensors run the reference
+    implementations, e.g. to compare results.
+
+    Returns:
+        Whether the kernels are loaded.
+
+    Raises:
+        OSError: If ``dltoolbox-kernels`` is installed but can't be loaded, e.g. with a CPU-only torch.
+    """
     if os.environ.get("DLTOOLBOX_DISABLE_KERNELS") == "1":
         return False
     # only a missing package is tolerated; a broken install (e.g. OSError from loading the op
@@ -40,7 +51,7 @@ def _load_kernels() -> bool:
     return True
 
 
-HAS_KERNELS = _load_kernels()
+load_kernels()
 
 
 class _ReferenceOnlyOp:
@@ -83,6 +94,6 @@ def custom_op(name: str) -> Callable[[Callable], Callable]:
     def decorator(fn: Callable) -> Callable:
         if not hasattr(torch.library, "custom_op"):
             return _ReferenceOnlyOp(fn)
-        return torch.library.custom_op(f"{NAMESPACE}::{name}", fn, mutates_args=())
+        return torch.library.custom_op(f"{_NAMESPACE}::{name}", fn, mutates_args=())
 
     return decorator

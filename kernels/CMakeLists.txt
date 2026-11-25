@@ -1,9 +1,26 @@
 cmake_minimum_required(VERSION 3.26)
 
-# Build for the local GPU unless CMAKE_CUDA_ARCHITECTURES or the CUDAARCHS environment variable
-# (e.g. CUDAARCHS="80;89;90") says otherwise. Must be set before project() enables CUDA.
+# Build for the GPUs of the build machine unless CMAKE_CUDA_ARCHITECTURES or the CUDAARCHS environment variable
+# (e.g. CUDAARCHS="80;89;90") lists the targets. Without a GPU, fail instead of nvcc's silent fallback to its oldest
+# default architecture. Must be set before project() enables CUDA.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
-  set(CMAKE_CUDA_ARCHITECTURES native)
+  execute_process(
+    COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+    OUTPUT_VARIABLE gpu_compute_caps
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE nvidia_smi_result
+    ERROR_QUIET
+  )
+  if(NOT nvidia_smi_result EQUAL 0 OR gpu_compute_caps STREQUAL "")
+    message(FATAL_ERROR
+      "No GPU found to build the kernels for. Set CUDAARCHS to the compute capabilities of the target GPUs, "
+      "e.g. CUDAARCHS=\"80;89;90\".")
+  endif()
+  # "8.9\n9.0" -> "89;90"
+  string(REPLACE "." "" gpu_compute_caps "${gpu_compute_caps}")
+  string(REPLACE "\n" ";" gpu_compute_caps "${gpu_compute_caps}")
+  list(REMOVE_DUPLICATES gpu_compute_caps)
+  set(CMAKE_CUDA_ARCHITECTURES "${gpu_compute_caps}")
 endif()
 
 project(dltoolbox_kernels LANGUAGES CXX CUDA)
