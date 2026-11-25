@@ -48,7 +48,7 @@ execute_process(
 # at load time the soname matches the copies the importing torch already loaded, and every CUDA
 # torch variant ships them under the same name, so no variant is baked in. cudart is linked
 # statically for the same reason.
-add_library(dltoolbox_kernels_ops MODULE csrc/ops.cpp csrc/bm3d_match.cu)
+add_library(dltoolbox_kernels_ops MODULE csrc/ops.cpp csrc/bm3d_match.cu csrc/bm3d_filter.cu)
 set_target_properties(dltoolbox_kernels_ops PROPERTIES
   PREFIX "lib"
   OUTPUT_NAME "dltoolbox_kernels_ops"
