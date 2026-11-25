@@ -167,11 +167,32 @@ def _full_dyadic(level: Callable[[int], np.ndarray], size: int) -> np.ndarray:
     return matrix
 
 
-def bior15_matrices(size: int) -> tuple[np.ndarray, np.ndarray]:
-    """Forward and inverse matrices of the full dyadic Bior1.5 decomposition of length ``size``.
+def bior15_analysis_matrix(size: int) -> np.ndarray:
+    """Full dyadic Bior1.5 decomposition of length ``size``, as the filterbank computes it, rows not normalized.
 
-    The forward matrix applies the analysis filterbank of [IPOL] section 4.3.2 with periodic extension,
-    iterated on the low-pass coefficients until one remains. Row 0 is then the constant (DC) basis vector.
+    Applies the analysis filterbank of [IPOL] section 4.3.2 with periodic extension, iterated on the
+    low-pass coefficients until one remains. Row 0 is then the constant (DC) basis vector.
+
+    Args:
+        size: Transform length, a power of two.
+
+    Returns:
+        The float64 (size, size) matrix.
+
+    Raises:
+        ValueError: If ``size`` is not a power of two.
+    """
+    _check_power_of_two(size)
+    return _full_dyadic(bior15_analysis_level, size)
+
+
+def bior15_matrices(size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Forward and inverse matrices of the Bior1.5 transform that BM3D uses.
+
+    The forward matrix is ``bior15_analysis_matrix(size)`` with each row scaled to unit Euclidean norm, as in
+    the MATLAB implementation of [TIP]'s authors. White noise of standard deviation sigma then has standard
+    deviation sigma in every coefficient, which the hard threshold ``lambda_3d * sigma`` assumes. For size 8,
+    the filterbank's rows 1 to 3 have norms 1.057, 1.029 and 1.029.
 
     Args:
         size: Transform length, a power of two.
@@ -183,8 +204,8 @@ def bior15_matrices(size: int) -> tuple[np.ndarray, np.ndarray]:
     Raises:
         ValueError: If ``size`` is not a power of two.
     """
-    _check_power_of_two(size)
-    forward = _full_dyadic(bior15_analysis_level, size)
+    analysis = bior15_analysis_matrix(size)
+    forward = analysis / np.linalg.norm(analysis, axis=1, keepdims=True)
     return forward, np.linalg.inv(forward)
 
 
@@ -195,7 +216,8 @@ def bior15_synthesis_matrix(size: int) -> np.ndarray:
         size: Transform length, a power of two.
 
     Returns:
-        The float64 (size, size) matrix, equal to ``bior15_matrices(size)[1]`` up to rounding.
+        The float64 (size, size) matrix, equal to ``np.linalg.inv(bior15_analysis_matrix(size))`` up to
+        rounding.
     """
     _check_power_of_two(size)
     matrix = np.eye(size)

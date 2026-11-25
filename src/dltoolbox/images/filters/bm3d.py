@@ -80,6 +80,9 @@ Deviations from the papers
 --------------------------
 - The block distance is computed on the pixels of Y ([TIP]'s lambda_2D = 0), as [IPOL] does. [TIP]
   computes it on Bior1.5 coefficients, which differs because Bior1.5 is not orthonormal.
+- The Bior1.5 basis vectors are scaled to unit norm, as in the MATLAB implementation of [TIP]'s authors, so
+  white noise has standard deviation sigma in every coefficient, as the hard threshold assumes. [IPOL] uses
+  the filterbank without scaling.
 - The opponent matrix is [TIP]'s eq. (13); [ICIP] eq. (1) prints its second row without the minus sign.
 - The step 1 weight is ``1 / N_har`` without [TIP] eq. (10)'s ``1 / sigma^2``: the factor is constant per
   channel and cancels, because each channel is aggregated separately.

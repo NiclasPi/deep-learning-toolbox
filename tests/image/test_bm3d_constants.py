@@ -5,6 +5,7 @@ import torch
 from dltoolbox.images.filters._bm3d_constants import (
     OPPONENT_INVERSE,
     OPPONENT_MATRIX,
+    bior15_analysis_matrix,
     bior15_matrices,
     bior15_synthesis_matrix,
     channel_sigmas,
@@ -59,8 +60,16 @@ def test_bior15_first_basis_vector_is_constant() -> None:
     np.testing.assert_allclose(forward[0], np.full(8, forward[0, 0]), atol=1e-12)
 
 
+def test_bior15_forward_is_analysis_with_unit_norm_rows() -> None:
+    forward, _ = bior15_matrices(8)
+    analysis = bior15_analysis_matrix(8)
+
+    np.testing.assert_allclose(np.linalg.norm(forward, axis=1), np.ones(8), atol=1e-12)
+    np.testing.assert_allclose(forward * np.linalg.norm(analysis, axis=1, keepdims=True), analysis, atol=1e-12)
+
+
 def test_bior15_synthesis_filters_match_inverse() -> None:
-    _, inverse = bior15_matrices(8)
+    inverse = np.linalg.inv(bior15_analysis_matrix(8))
 
     np.testing.assert_allclose(bior15_synthesis_matrix(8), inverse, atol=1e-12)
 
