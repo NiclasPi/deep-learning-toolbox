@@ -1,0 +1,37 @@
+# torch is a build dependency for its headers and sonames only. The op library is compiled against
+# the LibTorch stable ABI and links libtorch_cpu/libtorch_cuda by soname only (see CMakeLists.txt),
+# so whichever CUDA torch variant the isolated build env resolves is harmless, and the wheel works
+# with any CUDA torch >= 2.10 the consuming project picks.
+[build-system]
+requires = ["scikit-build-core>=0.10", "torch>=2.10.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "dltoolbox-kernels"
+# keep in lockstep with dltoolbox, whose `kernels` extra pins this version
+version = "0.1.6"
+description = "CUDA kernels for dltoolbox"
+authors = [
+  { name = "Niclas Pillath", email = "npillath@stimlabs.dev" }
+]
+requires-python = ">=3.12"
+dependencies = ["torch>=2.10.0"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.build-type = "Release"
+wheel.packages = ["src/dltoolbox_kernels"]
+# the op library uses no Python C API, so one py3-none wheel serves every Python version
+wheel.py-api = "py3"
+
+# NOTE: no torch index/source here. A [tool.uv.sources] entry for torch would propagate to git
+# consumers and force a variant on them. The consuming project owns the torch variant choice.
+
+[tool.uv]
+# rebuild on `uv sync` whenever the sources change, not only when the version does
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "csrc/**" },
+    { file = "src/**" },
+]
