@@ -60,6 +60,11 @@ dev = [
     "pytest",
     "ruff",
 ]
+# CUDA kernels, built from kernels/ on install. Linux with a CUDA torch only (conflicts with `cpu`).
+# Resolved via the workspace source below, so installing this extra requires uv.
+kernels = [
+    "dltoolbox-kernels==0.1.6; sys_platform == 'linux'",
+]
 
 [tool.uv]
 environments = [
@@ -76,9 +81,18 @@ conflicts = [
     { extra = "cu128" },
     { extra = "cu130" },
   ],
+  [
+    { extra = "cpu" },
+    { extra = "kernels" },
+  ],
 ]
 
+[tool.uv.workspace]
+members = ["kernels"]
+
 [tool.uv.sources]
+# a regular (non-editable) install puts the compiled op library into site-packages
+dltoolbox-kernels = { workspace = true, editable = false }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu128", extra = "cu128", marker = "sys_platform != 'darwin'" },
