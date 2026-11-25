@@ -25,24 +25,59 @@ __device__ __forceinline__ uint64_t selection_key(uint32_t bits, int candidate, 
          static_cast<uint64_t>(candidate);
 }
 
-template <bool Exact>
-__device__ __forceinline__ float patch_ssd(const float* candidate, const float* reference, int row_stride) {
+// keys each lane keeps sorted during selection
+constexpr int kListSize = 4;
+constexpr uint64_t kNoKey = ~uint64_t{0};
+
+// Fill `list` with the lane's kListSize smallest keys, ascending, padded with kNoKey; with `bounded`, only
+// keys above `floor`. Slots without a match have SSD bits kNoMatch and are skipped.
+template <int Slots>
+__device__ __forceinline__ void fill_list(uint64_t (&list)[kListSize], const uint32_t (&bits)[Slots], int lane,
+                                          int reference, uint64_t floor, bool bounded) {
+#pragma unroll
+  for (int i = 0; i < kListSize; ++i) {
+    list[i] = kNoKey;
+  }
+#pragma unroll
+  for (int j = 0; j < Slots; ++j) {
+    uint64_t key = selection_key(bits[j], lane + j * bm3d::kWarpSize, reference);
+    if (bits[j] == kNoMatch || (bounded && key <= floor)) {
+      continue;
+    }
+    // insertion into the sorted list, dropping the largest
+#pragma unroll
+    for (int i = 0; i < kListSize; ++i) {
+      const uint64_t smaller = key < list[i] ? key : list[i];
+      key = key < list[i] ? list[i] : key;
+      list[i] = smaller;
+    }
+  }
+}
+
+// SSDs of Chunk candidate patches at `offsets` in `region` with the reference patch, each summed row by row
+// from left to right and then over the rows from top to bottom. Every reference pixel is loaded once for
+// all candidates of the chunk.
+template <bool Exact, int Chunk>
+__device__ __forceinline__ void chunk_ssd(float (&total)[Chunk], const float* region, const int (&offsets)[Chunk],
+                                          const float* reference, int row_stride) {
   using A = Arith<Exact>;
-  float total = 0.0f;
+  float row[Chunk];
 #pragma unroll
   for (int r = 0; r < kPatch; ++r) {
-    const float* c = candidate + r * row_stride;
-    const float* p = reference + r * row_stride;
-    float d = A::sub(c[0], p[0]);
-    float row = A::mul(d, d);
 #pragma unroll
-    for (int x = 1; x < kPatch; ++x) {
-      d = A::sub(c[x], p[x]);
-      row = A::madd(d, d, row);
+    for (int x = 0; x < kPatch; ++x) {
+      const float p = reference[r * row_stride + x];
+#pragma unroll
+      for (int i = 0; i < Chunk; ++i) {
+        const float d = A::sub(region[offsets[i] + r * row_stride + x], p);
+        row[i] = x == 0 ? A::mul(d, d) : A::madd(d, d, row[i]);
+      }
     }
-    total = r == 0 ? row : A::add(total, row);
+#pragma unroll
+    for (int i = 0; i < Chunk; ++i) {
+      total[i] = r == 0 ? row[i] : A::add(total[i], row[i]);
+    }
   }
-  return total;
 }
 
 // Slots: candidates per lane, at least ceil(search_size^2 / 32)
@@ -91,44 +126,72 @@ __global__ void __launch_bounds__(kThreads) block_match_kernel(const float* __re
   const int reference = (ry - wy0) * window_width + (rx - wx0);
   const float* reference_patch = region + (ry - y_lo) * region_width + (rx - x_lo);
 
+  constexpr int kChunk = Slots < 8 ? Slots : 8;
+  static_assert(Slots % kChunk == 0, "Slots must be a multiple of the chunk size");
+  const int reference_offset = (ry - y_lo) * region_width + (rx - x_lo);
   uint32_t bits[Slots];
   int count = 0;
 #pragma unroll
-  for (int j = 0; j < Slots; ++j) {
-    const int c = lane + j * bm3d::kWarpSize;
-    bits[j] = kNoMatch;
-    if (c < num_candidates) {
+  for (int j0 = 0; j0 < Slots; j0 += kChunk) {
+    // the slots of a chunk lie beyond the window for every lane, or not
+    if (j0 * bm3d::kWarpSize >= num_candidates) {
+#pragma unroll
+      for (int i = 0; i < kChunk; ++i) {
+        bits[j0 + i] = kNoMatch;
+      }
+      continue;
+    }
+    int offsets[kChunk];
+#pragma unroll
+    for (int i = 0; i < kChunk; ++i) {
+      const int c = lane + (j0 + i) * bm3d::kWarpSize;
       const int cy = wy0 + c / window_width;
       const int cx = wx0 + c % window_width;
-      const float ssd =
-          patch_ssd<Exact>(region + (cy - y_lo) * region_width + (cx - x_lo), reference_patch, region_width);
-      if (c == reference || (strict ? ssd < threshold : ssd <= threshold)) {
-        bits[j] = __float_as_uint(ssd);
-        ++count;
-      }
+      // candidates beyond the window read the reference patch, which stays within the region
+      offsets[i] = c < num_candidates ? (cy - y_lo) * region_width + (cx - x_lo) : reference_offset;
+    }
+    float ssd[kChunk];
+    chunk_ssd<Exact, kChunk>(ssd, region, offsets, reference_patch, region_width);
+#pragma unroll
+    for (int i = 0; i < kChunk; ++i) {
+      const int c = lane + (j0 + i) * bm3d::kWarpSize;
+      const bool match =
+          c < num_candidates && (c == reference || (strict ? ssd[i] < threshold : ssd[i] <= threshold));
+      bits[j0 + i] = match ? __float_as_uint(ssd[i]) : kNoMatch;
+      count += match;
     }
   }
+  const int lane_matches = count;
   count = bm3d::warp_sum(count, bm3d::kFullMask, bm3d::kWarpSize);
   const int group_size = bm3d::floor_power_of_two(min(count, MaxGroup));
 
-  // lane i keeps the i-th smallest key
+  // Each lane keeps its kListSize smallest remaining keys sorted; a round takes the warp minimum of the
+  // list heads, and only the winning lane pops it, refilling its list from its slots once it runs empty.
+  // Lane i keeps the i-th smallest key.
+  uint64_t list[kListSize];
+#pragma unroll
+  for (int i = 0; i < kListSize; ++i) {
+    list[i] = kNoKey;
+  }
+  int popped = 0;
+  uint64_t last_popped = 0;
   int position = -1;
   for (int round = 0; round < group_size; ++round) {
-    uint64_t best = ~uint64_t{0};
-#pragma unroll
-    for (int j = 0; j < Slots; ++j) {
-      const uint64_t key = selection_key(bits[j], lane + j * bm3d::kWarpSize, reference);
-      best = key < best ? key : best;
+    if (list[0] == kNoKey && popped < lane_matches) {
+      fill_list<Slots>(list, bits, lane, reference, last_popped, popped > 0);
     }
-    best = bm3d::warp_min(best, bm3d::kFullMask, bm3d::kWarpSize);
-    const int winner = static_cast<int>(best & 0x7fffffffu);
+    const uint64_t best = bm3d::warp_min(list[0], bm3d::kFullMask, bm3d::kWarpSize);
+    if (list[0] == best) {
 #pragma unroll
-    for (int j = 0; j < Slots; ++j) {
-      if (lane + j * bm3d::kWarpSize == winner) {
-        bits[j] = kNoMatch;
+      for (int i = 0; i + 1 < kListSize; ++i) {
+        list[i] = list[i + 1];
       }
+      list[kListSize - 1] = kNoKey;
+      ++popped;
+      last_popped = best;
     }
     if (lane == round) {
+      const int winner = static_cast<int>(best & 0x7fffffffu);
       position = (wy0 + winner / window_width) * width + wx0 + winner % window_width;
     }
   }

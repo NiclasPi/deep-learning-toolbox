@@ -196,8 +196,15 @@ class FilterInputs:
     thresholds: tuple[float, float, float]
 
     def args(self, device: str) -> tuple:
-        tensors = (self.noisy, self.indices, self.transform, self.inverse, self.kaiser)
-        return (*(t.to(device) for t in tensors), *self.thresholds)
+        """Op arguments with the canvas and groups on ``device``; the 8x8 constants stay on the CPU."""
+        return (
+            self.noisy.to(device),
+            self.indices.to(device),
+            self.transform,
+            self.inverse,
+            self.kaiser,
+            *self.thresholds,
+        )
 
 
 @functools.cache
@@ -286,9 +293,10 @@ def test_hard_threshold_passes_opcheck() -> None:
         (lambda a: (a[0], a[1].cpu(), *a[2:]), "indices must be on the same CUDA device"),
         (lambda a: (a[0], a[1].long(), *a[2:]), "indices must be int32"),
         (lambda a: (*a[:2], a[2][:4, :4], *a[3:]), r"transform must have shape \(8, 8\)"),
-        (lambda a: (*a[:4], a[4].cpu(), *a[5:]), "kaiser must be on the same CUDA device"),
+        (lambda a: (*a[:4], a[4].cuda(), *a[5:]), "kaiser must be a CPU tensor"),
+        (lambda a: (*a[:3], a[3].double(), *a[4:]), "inverse must be float32"),
     ],
-    ids=["float64", "channels", "indices-device", "indices-dtype", "matrix-shape", "matrix-device"],
+    ids=["float64", "channels", "indices-device", "indices-dtype", "matrix-shape", "matrix-device", "matrix-dtype"],
 )
 def test_hard_threshold_rejects_unsupported_input(change, match_error: str) -> None:
     args = change(hard_inputs(FILTER_CASES[0]).args("cuda"))
@@ -310,8 +318,16 @@ class WienerInputs:
     variances: tuple[float, float, float]
 
     def args(self, device: str) -> tuple:
-        tensors = (self.noisy, self.basic, self.indices, self.transform, self.inverse, self.kaiser)
-        return (*(t.to(device) for t in tensors), *self.variances)
+        """Op arguments with the canvases and groups on ``device``; the 8x8 constants stay on the CPU."""
+        return (
+            self.noisy.to(device),
+            self.basic.to(device),
+            self.indices.to(device),
+            self.transform,
+            self.inverse,
+            self.kaiser,
+            *self.variances,
+        )
 
 
 @functools.cache

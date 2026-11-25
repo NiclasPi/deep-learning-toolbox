@@ -62,10 +62,11 @@ def _match(luma: torch.Tensor, params: Bm3dStepParams, margin: int, exact: bool)
     )
 
 
-def _transforms(params: Bm3dStepParams, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _transforms(params: Bm3dStepParams) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Transform, inverse and Kaiser window of a step as float32 CPU tensors, as the filter ops take them."""
     forward, inverse = transform_matrices(params.transform, params.patch_size)
     kaiser = kaiser_window(params.patch_size, params.kaiser_beta)
-    return tuple(to_float32_tensor(m, device) for m in (forward, inverse, kaiser))
+    return tuple(to_float32_tensor(m, "cpu") for m in (forward, inverse, kaiser))
 
 
 def _denoise_yuv(
@@ -80,7 +81,7 @@ def _denoise_yuv(
     canvas = _pad(yuv, margin).contiguous()
     indices = _match(canvas[:, 0], hard, margin, exact)
     thresholds = [profile.lambda_3d * sigma for sigma in sigmas]
-    basic = bm3d_hard_threshold(canvas, indices, *_transforms(hard, yuv.device), *thresholds, exact)
+    basic = bm3d_hard_threshold(canvas, indices, *_transforms(hard), *thresholds, exact)
     basic = _crop(basic, margin)
 
     wiener = profile.wiener
@@ -89,7 +90,7 @@ def _denoise_yuv(
     basic_canvas = _pad(basic, margin).contiguous()
     indices = _match(basic_canvas[:, 0], wiener, margin, exact)
     variances = [sigma * sigma for sigma in sigmas]
-    final = bm3d_wiener(canvas, basic_canvas, indices, *_transforms(wiener, yuv.device), *variances, exact)
+    final = bm3d_wiener(canvas, basic_canvas, indices, *_transforms(wiener), *variances, exact)
     return basic, _crop(final, margin)
 
 
