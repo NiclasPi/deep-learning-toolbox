@@ -175,6 +175,7 @@ def _filter_groups(noisy, basic, indices, transform, inverse, kaiser, shrink) ->
     """
     batch, channels, height, width = noisy.shape
     device = noisy.device
+    transform, inverse, kaiser = (m.to(device) for m in (transform, inverse, kaiser))
     k = transform.shape[0]
     num = torch.zeros(batch * channels * height * width, dtype=torch.int64, device=device)
     den = torch.zeros_like(num)
@@ -240,9 +241,10 @@ def bm3d_hard_threshold(
     Args:
         noisy: Float32 YUV canvas of shape (B, 3, H', W').
         indices: Int32 groups of shape (B, R, N) from ``bm3d_block_match``.
-        transform: Float32 (k, k) matrix of the 1D transform whose separable product is the 2D transform.
-        inverse: Float32 (k, k) inverse of ``transform``.
-        kaiser: Float32 (k, k) Kaiser window.
+        transform: Float32 (k, k) matrix of the 1D transform whose separable product is the 2D transform,
+            on the CPU: the CUDA kernel reads it on the host and passes it as kernel parameters.
+        inverse: Float32 (k, k) inverse of ``transform``, on the CPU.
+        kaiser: Float32 (k, k) Kaiser window, on the CPU.
         threshold_y: Hard threshold of the Y channel, ``lambda_3d * sigma_y``; rounded to float32.
         threshold_u: Hard threshold of the U channel; rounded to float32.
         threshold_v: Hard threshold of the V channel; rounded to float32.
@@ -303,9 +305,10 @@ def bm3d_wiener(
         noisy: Float32 YUV canvas of shape (B, 3, H', W').
         basic: Float32 basic-estimate canvas of the same shape.
         indices: Int32 groups of shape (B, R, N) from ``bm3d_block_match`` on the basic estimate.
-        transform: Float32 (k, k) matrix of the 1D transform whose separable product is the 2D transform.
-        inverse: Float32 (k, k) inverse of ``transform``.
-        kaiser: Float32 (k, k) Kaiser window.
+        transform: Float32 (k, k) matrix of the 1D transform whose separable product is the 2D transform,
+            on the CPU: the CUDA kernel reads it on the host and passes it as kernel parameters.
+        inverse: Float32 (k, k) inverse of ``transform``, on the CPU.
+        kaiser: Float32 (k, k) Kaiser window, on the CPU.
         sigma2_y: Noise variance of the Y channel; rounded to float32.
         sigma2_u: Noise variance of the U channel; rounded to float32.
         sigma2_v: Noise variance of the V channel; rounded to float32.

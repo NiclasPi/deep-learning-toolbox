@@ -66,9 +66,10 @@ constexpr int kPatchArea = kPatch * kPatch;
 
 // In-place separable 2D transform Y = M X M^T of a row-major 8x8 patch, rows first. Each output is
 // sum_k M[i][k] * x[k], summed sequentially over k from the first product, like transform_2d in
-// _bm3d_constants. `m` is the row-major 8x8 matrix, typically in shared memory.
+// _bm3d_constants. `m` is the row-major 8x8 matrix; as a kernel parameter, its elements are constant-bank
+// operands of the multiplications and need no registers.
 template <bool Exact>
-__device__ __forceinline__ void transform_2d(float (&x)[kPatchArea], const float* m) {
+__device__ __forceinline__ void transform_2d(float (&x)[kPatchArea], const float (&m)[kPatchArea]) {
   using A = Arith<Exact>;
   float t[kPatch];
 #pragma unroll

@@ -58,8 +58,11 @@ void check_canvas(const Tensor& canvas, const Tensor& like, const char* message)
   STD_TORCH_CHECK(canvas.scalar_type() == ScalarType::Float, message, " must be float32");
 }
 
-void check_matrix(const Tensor& matrix, const Tensor& like, const char* name) {
-  check_canvas(matrix, like, name);
+// The 8x8 constants are read on the host and passed to the kernels as parameters, so they must be CPU
+// tensors; that needs no synchronization with the device.
+void check_matrix(const Tensor& matrix, const char* name) {
+  STD_TORCH_CHECK(matrix.is_cpu(), name, " must be a CPU tensor");
+  STD_TORCH_CHECK(matrix.scalar_type() == ScalarType::Float, name, " must be float32");
   STD_TORCH_CHECK(matrix.dim() == 2 && matrix.size(0) == 8 && matrix.size(1) == 8, name, " must have shape (8, 8)");
 }
 
@@ -76,9 +79,9 @@ int64_t check_filter_inputs(const char* op, const Tensor& noisy, const Tensor& i
                   ": indices must have shape (B, R, N) with the batch size of noisy");
   const int64_t max_group = indices.size(2);
   STD_TORCH_CHECK(max_group == 16 || max_group == 32, op, ": the group size N of indices must be 16 or 32");
-  check_matrix(transform, noisy, "transform");
-  check_matrix(inverse, noisy, "inverse");
-  check_matrix(kaiser, noisy, "kaiser");
+  check_matrix(transform, "transform");
+  check_matrix(inverse, "inverse");
+  check_matrix(kaiser, "kaiser");
   return max_group;
 }
 

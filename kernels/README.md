@@ -111,6 +111,36 @@ Run the tests both with and without the kernels. Kernel tests skip without them,
 DLTOOLBOX_DISABLE_KERNELS=1 .venv/bin/python -m pytest tests/image tests/test_custom_ops.py
 ```
 
+## BM3D performance
+
+`kernels/benchmarks/bm3d.py` times `bm3d()` end to end and each of its four op calls, for the fast kernels (the default), the exact kernels (`deterministic=True`) and, for 512x512, the PyTorch reference on CUDA:
+
+```bash
+.venv/bin/python kernels/benchmarks/bm3d.py
+```
+
+Results on an RTX 4070 SUPER (compute capability 8.9) with CUDA 12.8, driver 595.99.02 and torch 2.11.0+cu128, for a noisy synthetic RGB image (sigma 25), median milliseconds:
+
+| input | variant | end to end (ms) | Mpx/s | match 1 | hard | match 2 | wiener |
+|---|---|---|---|---|---|---|---|
+| 512x512 | fast | 11.86 | 22.1 | 1.64 | 1.94 | 1.74 | 6.00 |
+| 512x512 | exact | 17.31 | 15.1 | 1.78 | 3.34 | 1.84 | 9.88 |
+| 512x512 | reference | 1590.90 | 0.2 | 420.16 | 97.41 | 423.96 | 643.27 |
+| 1920x1080 | fast | 92.73 | 22.4 | 13.28 | 15.35 | 13.95 | 49.33 |
+| 1920x1080 | exact | 135.99 | 15.2 | 13.86 | 27.08 | 14.36 | 79.29 |
+| 3840x2160 | fast | 377.91 | 21.9 | 53.16 | 60.85 | 55.65 | 195.69 |
+| 3840x2160 | exact | 550.49 | 15.1 | 55.15 | 109.75 | 57.19 | 316.26 |
+| 16 x 256x256 | fast | 45.56 | 23.0 | 6.36 | 7.87 | 6.73 | 24.24 |
+| 16 x 256x256 | exact | 67.17 | 15.6 | 6.84 | 13.12 | 7.18 | 39.17 |
+
+The block-matching kernels run at about 90% of the SM's shared-memory and compute throughput. The filter kernels (hard, wiener) are bound by latency: each lane holds a whole 8x8 patch, which takes about 250 registers and leaves room for only 8 warps per SM, too few to hide the latency of the patch loads and of the shared-memory atomics of the aggregation.
+
+To profile with Nsight Compute, use a small input: on a GPU that drives a display, the instrumented replays of larger inputs can exceed the display watchdog and fail with `LaunchFailed`. Reading the performance counters needs root, or the driver option `NVreg_RestrictProfilingToAdminUsers=0`:
+
+```bash
+sudo /usr/local/cuda/bin/ncu --target-processes all -k regex:"block_match|filter_kernel" -c 4 --set full -o bm3d .venv/bin/python kernels/benchmarks/bm3d.py --inputs 512x512
+```
+
 ## Design
 
 ### Package layout
@@ -122,7 +152,10 @@ kernels/
 ├── csrc/
 │   ├── ops.cpp                     # stable-API wrappers, registered for the CUDA dispatch key
 │   ├── bm3d_common.cuh             # device code shared by the BM3D kernels
-│   └── bm3d_match.{cu,h}           # one kernel and its launcher per op
+│   ├── bm3d_match.{cu,h}           # block matching: kernel and launcher
+│   └── bm3d_filter.{cu,h}          # hard-threshold and Wiener filtering: kernels and launchers
+├── benchmarks/
+│   └── bm3d.py                     # timing of bm3d() and its ops
 └── src/dltoolbox_kernels/
     └── __init__.py                 # loads the op library with torch.ops.load_library
 ```
