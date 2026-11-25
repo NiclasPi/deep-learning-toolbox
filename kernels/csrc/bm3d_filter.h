@@ -14,3 +14,12 @@ const char* launch_bm3d_hard_threshold(const float* noisy, const int32_t* indice
                                        int64_t width, int64_t num_refs, int64_t max_group, const float* transform,
                                        const float* inverse, const float* kaiser, float threshold_y,
                                        float threshold_u, float threshold_v, bool exact, void* stream);
+
+// Collaborative Wiener filtering and aggregation of BM3D step 2, with the semantics of
+// dltoolbox.images.filters._bm3d_ops.bm3d_wiener. Arguments as for launch_bm3d_hard_threshold, plus the
+// float32 basic-estimate canvas `basic` of the shape of `noisy` and the per-channel noise variances.
+const char* launch_bm3d_wiener(const float* noisy, const float* basic, const int32_t* indices, int64_t* numerator,
+                               int64_t* denominator, float* out, int64_t batch, int64_t height, int64_t width,
+                               int64_t num_refs, int64_t max_group, const float* transform, const float* inverse,
+                               const float* kaiser, float sigma2_y, float sigma2_u, float sigma2_v, bool exact,
+                               void* stream);
