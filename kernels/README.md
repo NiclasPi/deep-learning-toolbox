@@ -59,9 +59,9 @@ If the kernels are installed and not disabled but can't be loaded, e.g. with a C
 
 ## Adding a kernel
 
-A kernel always comes with a reference implementation in `dltoolbox`, which defines the op. The placeholder op `placeholder_scale` shows every piece; the steps below use a hypothetical op `my_filter`.
+A kernel always comes with a reference implementation in `dltoolbox`, which defines the op. The op `bm3d_block_match` shows every piece; the steps below use a hypothetical op `my_filter`.
 
-1. **Define the op in `dltoolbox`.** Decorate the reference implementation with `custom_op` from [`dltoolbox.custom_ops`](../src/dltoolbox/custom_ops.py) and register a fake implementation, which `torch.compile` uses to infer output shapes. The schema is inferred from the type hints, so annotate every argument and the return type. Example: [`src/dltoolbox/images/filters/_ops.py`](../src/dltoolbox/images/filters/_ops.py).
+1. **Define the op in `dltoolbox`.** Decorate the reference implementation with `custom_op` from [`dltoolbox.custom_ops`](../src/dltoolbox/custom_ops.py) and register a fake implementation, which `torch.compile` uses to infer output shapes. The schema is inferred from the type hints, so annotate every argument and the return type. Example: [`src/dltoolbox/images/filters/_bm3d_ops.py`](../src/dltoolbox/images/filters/_bm3d_ops.py).
 
    ```python
    import torch
@@ -76,9 +76,9 @@ A kernel always comes with a reference implementation in `dltoolbox`, which defi
        return torch.empty_like(x)
    ```
 
-2. **Write the CUDA kernel.** Add `kernels/csrc/my_filter.cu` with the kernel and its launcher: a plain function that takes raw pointers and a `void*` stream and launches the kernel. Declare the launcher in `kernels/csrc/my_filter.h`. Keep torch headers out of `.cu` files. Example: [`csrc/placeholder_scale.cu`](csrc/placeholder_scale.cu) and [`csrc/placeholder_scale.h`](csrc/placeholder_scale.h).
+2. **Write the CUDA kernel.** Add `kernels/csrc/my_filter.cu` with the kernel and its launcher: a plain function that takes raw pointers and a `void*` stream and launches the kernel. Declare the launcher in `kernels/csrc/my_filter.h`. Keep torch headers out of `.cu` files. Example: [`csrc/bm3d_match.cu`](csrc/bm3d_match.cu) and [`csrc/bm3d_match.h`](csrc/bm3d_match.h).
 
-3. **Register the kernel.** In [`csrc/ops.cpp`](csrc/ops.cpp), include `my_filter.h` and add a wrapper: the function torch calls with the op's tensors. It checks the inputs, allocates the output and calls the launcher on the current CUDA stream; copy `placeholder_scale_cuda` as a template. Then register the wrapper under the op's name inside the existing `STABLE_TORCH_LIBRARY_IMPL(dltoolbox, CUDA, m)` block:
+3. **Register the kernel.** In [`csrc/ops.cpp`](csrc/ops.cpp), include `my_filter.h` and add a wrapper: the function torch calls with the op's tensors. It checks the inputs, allocates the output and calls the launcher on the current CUDA stream; copy `bm3d_block_match_cuda` as a template. Then register the wrapper under the op's name inside the existing `STABLE_TORCH_LIBRARY_IMPL(dltoolbox, CUDA, m)` block:
 
    ```cpp
    m.impl("my_filter", TORCH_BOX(&my_filter_cuda));
@@ -88,7 +88,7 @@ A kernel always comes with a reference implementation in `dltoolbox`, which defi
 
 4. **Add the `.cu` file** to `add_library(dltoolbox_kernels_ops ...)` in [`CMakeLists.txt`](CMakeLists.txt). The header doesn't go in the list.
 
-5. **Test** that the kernel matches the reference and that the op passes `torch.library.opcheck`, as [`tests/image/test_filter_ops.py`](../tests/image/test_filter_ops.py) does for `placeholder_scale`.
+5. **Test** that the kernel matches the reference and that the op passes `torch.library.opcheck`, as [`tests/image/test_bm3d_ops.py`](../tests/image/test_bm3d_ops.py) does for `bm3d_block_match`.
 
 ## Building and testing locally
 
@@ -107,8 +107,8 @@ uv sync --extra cu128 --extra dev --extra kernels --reinstall-package dltoolbox-
 Run the tests both with and without the kernels. Kernel tests skip without them, and the CUDA cases then run through the reference implementations:
 
 ```bash
-.venv/bin/python -m pytest tests/image/test_filter_ops.py
-DLTOOLBOX_DISABLE_KERNELS=1 .venv/bin/python -m pytest tests/image/test_filter_ops.py
+.venv/bin/python -m pytest tests/image tests/test_custom_ops.py
+DLTOOLBOX_DISABLE_KERNELS=1 .venv/bin/python -m pytest tests/image tests/test_custom_ops.py
 ```
 
 ## Design
@@ -121,7 +121,8 @@ kernels/
 ├── CMakeLists.txt                  # builds the op library libdltoolbox_kernels_ops.so
 ├── csrc/
 │   ├── ops.cpp                     # stable-API wrappers, registered for the CUDA dispatch key
-│   └── placeholder_scale.{cu,h}    # one kernel and its launcher per op
+│   ├── bm3d_common.cuh             # device code shared by the BM3D kernels
+│   └── bm3d_match.{cu,h}           # one kernel and its launcher per op
 └── src/dltoolbox_kernels/
     └── __init__.py                 # loads the op library with torch.ops.load_library
 ```
