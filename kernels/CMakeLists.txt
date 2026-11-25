@@ -48,7 +48,7 @@ execute_process(
 # at load time the soname matches the copies the importing torch already loaded, and every CUDA
 # torch variant ships them under the same name, so no variant is baked in. cudart is linked
 # statically for the same reason.
-add_library(dltoolbox_kernels_ops MODULE csrc/ops.cpp csrc/placeholder_scale.cu)
+add_library(dltoolbox_kernels_ops MODULE csrc/ops.cpp csrc/bm3d_match.cu)
 set_target_properties(dltoolbox_kernels_ops PROPERTIES
   PREFIX "lib"
   OUTPUT_NAME "dltoolbox_kernels_ops"
@@ -65,6 +65,11 @@ target_link_libraries(dltoolbox_kernels_ops PRIVATE
 target_compile_definitions(dltoolbox_kernels_ops PRIVATE
   USE_CUDA
   TORCH_TARGET_VERSION=0x020a000000000000
+)
+# No --use_fast_math: its flush-to-zero also applies to the exact kernel variants, which must round like
+# the PyTorch reference. FMA contraction stays on; the exact variants use intrinsics that are never contracted.
+target_compile_options(dltoolbox_kernels_ops PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --extra-device-vectorization>
 )
 
 # the pure-Python shim ships via [tool.scikit-build] wheel.packages
