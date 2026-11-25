@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "bm3d_filter.h"
 #include "bm3d_match.h"
 
 namespace {
@@ -51,8 +52,65 @@ Tensor bm3d_block_match_cuda(const Tensor& luma, int64_t margin, int64_t patch_s
   return out;
 }
 
+void check_canvas(const Tensor& canvas, const Tensor& like, const char* message) {
+  STD_TORCH_CHECK(canvas.is_cuda() && canvas.get_device_index() == like.get_device_index(), message,
+                  " must be on the same CUDA device as noisy");
+  STD_TORCH_CHECK(canvas.scalar_type() == ScalarType::Float, message, " must be float32");
+}
+
+void check_matrix(const Tensor& matrix, const Tensor& like, const char* name) {
+  check_canvas(matrix, like, name);
+  STD_TORCH_CHECK(matrix.dim() == 2 && matrix.size(0) == 8 && matrix.size(1) == 8, name, " must have shape (8, 8)");
+}
+
+// Checks shared by the filter ops; returns max_group.
+int64_t check_filter_inputs(const char* op, const Tensor& noisy, const Tensor& indices, const Tensor& transform,
+                            const Tensor& inverse, const Tensor& kaiser) {
+  STD_TORCH_CHECK(noisy.is_cuda(), op, ": noisy must be a CUDA tensor");
+  STD_TORCH_CHECK(noisy.scalar_type() == ScalarType::Float, op, ": noisy must be float32");
+  STD_TORCH_CHECK(noisy.dim() == 4 && noisy.size(1) == 3, op, ": noisy must have shape (B, 3, H, W)");
+  STD_TORCH_CHECK(indices.is_cuda() && indices.get_device_index() == noisy.get_device_index(), op,
+                  ": indices must be on the same CUDA device as noisy");
+  STD_TORCH_CHECK(indices.scalar_type() == ScalarType::Int, op, ": indices must be int32");
+  STD_TORCH_CHECK(indices.dim() == 3 && indices.size(0) == noisy.size(0), op,
+                  ": indices must have shape (B, R, N) with the batch size of noisy");
+  const int64_t max_group = indices.size(2);
+  STD_TORCH_CHECK(max_group == 16 || max_group == 32, op, ": the group size N of indices must be 16 or 32");
+  check_matrix(transform, noisy, "transform");
+  check_matrix(inverse, noisy, "inverse");
+  check_matrix(kaiser, noisy, "kaiser");
+  return max_group;
+}
+
+Tensor bm3d_hard_threshold_cuda(const Tensor& noisy, const Tensor& indices, const Tensor& transform,
+                                const Tensor& inverse, const Tensor& kaiser, double threshold_y, double threshold_u,
+                                double threshold_v, bool exact) {
+  const int64_t max_group = check_filter_inputs("bm3d_hard_threshold", noisy, indices, transform, inverse, kaiser);
+
+  const torch::stable::accelerator::DeviceGuard guard(noisy.get_device_index());
+  const Tensor src = torch::stable::contiguous(noisy);
+  const Tensor groups = torch::stable::contiguous(indices);
+  const Tensor forward_m = torch::stable::contiguous(transform);
+  const Tensor inverse_m = torch::stable::contiguous(inverse);
+  const Tensor window = torch::stable::contiguous(kaiser);
+  const std::vector<int64_t> shape{src.size(0), src.size(1), src.size(2), src.size(3)};
+  Tensor numerator = torch::stable::new_zeros(src, shape, ScalarType::Long);
+  Tensor denominator = torch::stable::new_zeros(src, shape, ScalarType::Long);
+  Tensor out = torch::stable::new_empty(src, shape);
+
+  const char* error = launch_bm3d_hard_threshold(
+      src.const_data_ptr<float>(), groups.const_data_ptr<int32_t>(), numerator.mutable_data_ptr<int64_t>(),
+      denominator.mutable_data_ptr<int64_t>(), out.mutable_data_ptr<float>(), src.size(0), src.size(2), src.size(3),
+      groups.size(1), max_group, forward_m.const_data_ptr<float>(), inverse_m.const_data_ptr<float>(),
+      window.const_data_ptr<float>(), static_cast<float>(threshold_y), static_cast<float>(threshold_u),
+      static_cast<float>(threshold_v), exact, current_stream(src));
+  STD_TORCH_CHECK(error == nullptr, error);
+  return out;
+}
+
 }  // namespace
 
 STABLE_TORCH_LIBRARY_IMPL(dltoolbox, CUDA, m) {
   m.impl("bm3d_block_match", TORCH_BOX(&bm3d_block_match_cuda));
+  m.impl("bm3d_hard_threshold", TORCH_BOX(&bm3d_hard_threshold_cuda));
 }

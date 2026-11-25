@@ -8,8 +8,17 @@ import pytest
 import torch
 
 from dltoolbox.custom_ops import load_kernels
-from dltoolbox.images.filters._bm3d_constants import pad_symmetric
-from dltoolbox.images.filters._bm3d_ops import bm3d_block_match
+from dltoolbox.images.filters._bm3d_constants import (
+    NORMAL_PROFILE,
+    OPPONENT_MATRIX,
+    channel_sigmas,
+    kaiser_window,
+    pad_symmetric,
+    to_float32_tensor,
+    transform_matrices,
+)
+from dltoolbox.images.filters._bm3d_ops import bm3d_block_match, bm3d_hard_threshold
+from dltoolbox.images.filters.bm3d import _mix_channels
 
 requires_kernels = pytest.mark.skipif(
     not torch.cuda.is_available() or not load_kernels(), reason="CUDA with dltoolbox-kernels not available"
@@ -150,3 +159,136 @@ def test_block_match_rejects_wrong_dimensions() -> None:
         torch.ops.dltoolbox.bm3d_block_match.default(
             torch.zeros((1, 1, 20, 20), device="cuda"), 0, PATCH, STEP, SEARCH, 16, 1e5, False, True
         )
+
+
+@dataclass(frozen=True)
+class FilterCase:
+    height: int
+    width: int
+    margin: int
+    sigma: float
+    batch: int = 1
+    max_group: int = 16
+
+
+FILTER_CASES = [
+    FilterCase(37, 53, margin=0, sigma=5.0),
+    FilterCase(64, 64, margin=19, sigma=25.0),
+    FilterCase(96, 128, margin=0, sigma=40.0),
+    FilterCase(96, 128, margin=19, sigma=25.0),
+    FilterCase(37, 53, margin=19, sigma=25.0, batch=3),
+    FilterCase(64, 64, margin=0, sigma=40.0, batch=3),
+    FilterCase(64, 64, margin=19, sigma=25.0, max_group=32),
+]
+
+
+@dataclass(frozen=True)
+class FilterInputs:
+    """CPU tensors of one filter case: noisy YUV canvas, groups, matrices and per-channel thresholds."""
+
+    noisy: torch.Tensor
+    indices: torch.Tensor
+    transform: torch.Tensor
+    inverse: torch.Tensor
+    kaiser: torch.Tensor
+    thresholds: tuple[float, float, float]
+
+    def args(self, device: str) -> tuple:
+        tensors = (self.noisy, self.indices, self.transform, self.inverse, self.kaiser)
+        return (*(t.to(device) for t in tensors), *self.thresholds)
+
+
+@functools.cache
+def hard_inputs(case: FilterCase) -> FilterInputs:
+    """Noisy synthetic RGB in YUV, padded by the margin, grouped by the reference block matching of step 1."""
+    yy, xx = np.mgrid[0 : case.height, 0 : case.width]
+    clean = np.stack(
+        [
+            128 + 100 * np.sin(xx / 17.0) * np.cos(yy / 23.0),
+            xx * 255 / case.width,
+            np.where((xx // 16 + yy // 16) % 2 == 0, 200, 50),
+        ]
+    )
+    noise = np.random.default_rng(1).normal(0, case.sigma, (case.batch, 3, case.height, case.width))
+    rgb = torch.from_numpy(np.clip(clean + noise, 0, 255).astype(np.float32))
+    yuv = _mix_channels(rgb, to_float32_tensor(OPPONENT_MATRIX, "cpu"))
+    noisy = pad_symmetric(yuv, case.margin) if case.margin else yuv
+    hard = NORMAL_PROFILE.hard
+    indices = bm3d_block_match(
+        noisy[:, 0].contiguous(), case.margin, PATCH, STEP, SEARCH, case.max_group, hard.threshold * 64, False, True
+    )
+    forward, inverse = transform_matrices(hard.transform, PATCH)
+    matrices = [to_float32_tensor(m, "cpu") for m in (forward, inverse, kaiser_window(PATCH, hard.kaiser_beta))]
+    thresholds = tuple(NORMAL_PROFILE.lambda_3d * s for s in channel_sigmas((case.sigma,) * 3))
+    return FilterInputs(noisy.contiguous(), indices, *matrices, thresholds)
+
+
+@functools.cache
+def hard_reference(case: FilterCase) -> torch.Tensor:
+    return bm3d_hard_threshold(*hard_inputs(case).args("cpu"), True)
+
+
+def inner(x: torch.Tensor, margin: int) -> torch.Tensor:
+    return x[..., margin : x.shape[-2] - margin, margin : x.shape[-1] - margin]
+
+
+@pytest.mark.parametrize("case", FILTER_CASES, ids=str)
+def test_exact_hard_threshold_equals_reference(case: FilterCase) -> None:
+    out = bm3d_hard_threshold(*hard_inputs(case).args("cuda"), True).cpu()
+
+    torch.testing.assert_close(out, hard_reference(case), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("case", FILTER_CASES, ids=str)
+def test_fast_hard_threshold_is_close_to_reference(case: FilterCase) -> None:
+    out = bm3d_hard_threshold(*hard_inputs(case).args("cuda"), False).cpu()
+
+    difference = (out - hard_reference(case)).abs()
+    assert difference.max() <= 0.01
+    assert difference.mean() <= 1e-4
+
+
+@pytest.mark.parametrize("case", FILTER_CASES[:2], ids=str)
+def test_exact_hard_threshold_without_thresholds_is_identity(case: FilterCase) -> None:
+    inputs = hard_inputs(case)
+
+    out = bm3d_hard_threshold(*inputs.args("cuda")[:5], 0.0, 0.0, 0.0, True).cpu()
+
+    torch.testing.assert_close(inner(out, case.margin), inner(inputs.noisy, case.margin), atol=1e-3, rtol=0)
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_hard_threshold_is_deterministic(exact: bool) -> None:
+    args = hard_inputs(FILTER_CASES[3]).args("cuda")
+
+    first = bm3d_hard_threshold(*args, exact)
+    second = bm3d_hard_threshold(*args, exact)
+
+    torch.testing.assert_close(first, second, atol=0, rtol=0)
+
+
+@requires_opcheck
+def test_hard_threshold_passes_opcheck() -> None:
+    torch.library.opcheck(
+        torch.ops.dltoolbox.bm3d_hard_threshold.default, (*hard_inputs(FILTER_CASES[0]).args("cuda"), False)
+    )
+
+
+# Tests: the kernel rejects inputs that the reference would accept or fail on differently.
+@pytest.mark.parametrize(
+    ("change", "match_error"),
+    [
+        (lambda a: (a[0].double(), *a[1:]), "noisy must be float32"),
+        (lambda a: (a[0][:, :2], *a[1:]), r"noisy must have shape \(B, 3, H, W\)"),
+        (lambda a: (a[0], a[1].cpu(), *a[2:]), "indices must be on the same CUDA device"),
+        (lambda a: (a[0], a[1].long(), *a[2:]), "indices must be int32"),
+        (lambda a: (*a[:2], a[2][:4, :4], *a[3:]), r"transform must have shape \(8, 8\)"),
+        (lambda a: (*a[:4], a[4].cpu(), *a[5:]), "kaiser must be on the same CUDA device"),
+    ],
+    ids=["float64", "channels", "indices-device", "indices-dtype", "matrix-shape", "matrix-device"],
+)
+def test_hard_threshold_rejects_unsupported_input(change, match_error: str) -> None:
+    args = change(hard_inputs(FILTER_CASES[0]).args("cuda"))
+
+    with pytest.raises(RuntimeError, match=match_error):
+        torch.ops.dltoolbox.bm3d_hard_threshold.default(*args, True)
