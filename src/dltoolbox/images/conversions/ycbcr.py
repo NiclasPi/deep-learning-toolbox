@@ -5,6 +5,9 @@ from typing import overload
 import numpy as np
 import torch
 
+from dltoolbox.images.conversions._utils import check_rgb_shape
+from dltoolbox.utils import _get_backend
+
 _LUMA_WEIGHTS = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 """BT.601 luma weights of R, G and B."""
 _CB_SCALE = 0.5 / (1.0 - 0.114)
@@ -58,11 +61,9 @@ def rgb_to_ycbcr(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Ten
 def rgb_to_ycbcr(
     x: np.ndarray | torch.Tensor,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if isinstance(x, torch.Tensor):
-        return _rgb_to_ycbcr_pt(x)
-    if isinstance(x, np.ndarray):
-        return _rgb_to_ycbcr_np(x)
-    raise TypeError(f"x must be a numpy array or a torch tensor, got {type(x).__name__}")
+    backend = _get_backend(x)
+    check_rgb_shape(x, channel_dim=-1)
+    return _rgb_to_ycbcr_pt(x) if backend == "torch" else _rgb_to_ycbcr_np(x)
 
 
 @overload
@@ -76,11 +77,5 @@ def ycbcr_to_rgb(y: torch.Tensor, cb: torch.Tensor, cr: torch.Tensor) -> torch.T
 def ycbcr_to_rgb(
     y: np.ndarray | torch.Tensor, cb: np.ndarray | torch.Tensor, cr: np.ndarray | torch.Tensor
 ) -> np.ndarray | torch.Tensor:
-    if isinstance(y, torch.Tensor) and isinstance(cb, torch.Tensor) and isinstance(cr, torch.Tensor):
-        return _ycbcr_to_rgb_pt(y, cb, cr)
-    if isinstance(y, np.ndarray) and isinstance(cb, np.ndarray) and isinstance(cr, np.ndarray):
-        return _ycbcr_to_rgb_np(y, cb, cr)
-    raise TypeError(
-        "y, cb and cr must be all numpy arrays or all torch tensors, "
-        f"got {type(y).__name__}, {type(cb).__name__} and {type(cr).__name__}"
-    )
+    backend = _get_backend(y, cb, cr)
+    return _ycbcr_to_rgb_pt(y, cb, cr) if backend == "torch" else _ycbcr_to_rgb_np(y, cb, cr)

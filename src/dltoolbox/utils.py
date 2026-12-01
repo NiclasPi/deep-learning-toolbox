@@ -1,6 +1,6 @@
 import os
 import random
-from typing import Sequence, Tuple, Union
+from typing import Literal, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -54,3 +54,20 @@ def get_tolerances(dtype: Union[np.dtype, torch.dtype]) -> Tuple[float, float]:
         return 1e-7, 1e-7
     else:
         return 0.0, 0.0
+
+
+def _get_backend(*arrays: np.ndarray | torch.Tensor) -> Literal["numpy", "torch"]:
+    """Return the backend shared by all ``arrays``.
+
+    Raises:
+        ValueError: If no arrays are given.
+        TypeError: If the arrays are not all numpy arrays or all torch tensors.
+    """
+    if not arrays:
+        raise ValueError("Expected at least one array")
+    if all(isinstance(x, np.ndarray) for x in arrays):
+        return "numpy"
+    if all(isinstance(x, torch.Tensor) for x in arrays):
+        return "torch"
+    types = ", ".join(type(x).__name__ for x in arrays)
+    raise TypeError(f"Expected all numpy arrays or all torch tensors, got {types}")
