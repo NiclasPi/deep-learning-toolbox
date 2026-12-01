@@ -57,7 +57,7 @@ OpenCV's CPU version computes everything after reading the image in integer arit
 Triton port reproduces each step:
 
 - The Lab conversions are ports of OpenCV's 8-bit ``COLOR_LBGR2Lab`` and ``COLOR_Lab2LBGR``, in
-  ``dltoolbox.images._conversions``. ``COLOR_LBGR2Lab`` means linear BGR to Lab in OpenCV's names.
+  ``dltoolbox.images.conversions.lab``. ``COLOR_LBGR2Lab`` means linear BGR to Lab in OpenCV's names.
 - Each patch distance is a sum of squared differences in whole numbers. It is averaged by shifting it
   right by the next power of two of the patch area, not by dividing by the area.
 - Weights come from OpenCV's table of rounded, fixed-point values of ``exp(-distance / (h^2 * cn))``,
@@ -69,7 +69,7 @@ for every other input. OpenCV's CUDA version applies the sRGB gamma curve before
 (``COLOR_BGR2Lab``) and computes its weights in floating point, so its results differ from the CPU
 version's: by up to 85 levels per channel on the 0 to 255 RGB scale from the gamma curve alone.
 
-``tests/image/test_conversions.py`` and ``tests/image/test_non_local_means.py`` compare the port with
+``tests/image/conversions/test_lab.py`` and ``tests/image/test_non_local_means.py`` compare the port with
 OpenCV.
 
 References
@@ -93,7 +93,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from dltoolbox.images._conversions import lab_to_rgb, rgb_to_lab
+from dltoolbox.images.conversions._utils import check_8bit, check_rgb_shape
+from dltoolbox.images.conversions.lab import lab_to_rgb, rgb_to_lab
+from dltoolbox.utils import _get_backend
 
 try:
     import triton
@@ -303,28 +305,9 @@ def non_local_means(
             - ``h`` is not positive.
             - A window size is not odd and positive.
     """
-    if isinstance(image, torch.Tensor):
-        is_float32 = image.dtype == torch.float32
-        is_valid_dtype = is_float32 or image.dtype == torch.uint8
-        is_valid_shape = (image.ndim == 3 and image.shape[0] == 3) or (image.ndim == 4 and image.shape[1] == 3)
-        expected_shape = "(3, H, W) or (B, 3, H, W)"
-    elif isinstance(image, np.ndarray):
-        is_float32 = image.dtype == np.float32
-        is_valid_dtype = is_float32 or image.dtype == np.uint8
-        is_valid_shape = image.ndim == 3 and image.shape[0] == 3
-        expected_shape = "(3, H, W)"
-    else:
-        raise TypeError(f"Image type {type(image)} not supported")
-
-    if not is_valid_dtype:
-        raise TypeError(f"Image dtype must be uint8 or float32, got {image.dtype}")
-    if not is_valid_shape:
-        raise ValueError(f"Image must be of shape {expected_shape}, got {tuple(image.shape)}")
-    # comparisons with NaN are False, so NaN fails this check too
-    if is_float32 and not ((image >= 0) & (image <= 255)).all():
-        raise ValueError(
-            f"Float32 image values must be in [0, 255], got values in [{image.min().item()}, {image.max().item()}]"
-        )
+    backend = _get_backend(image)
+    check_8bit(image)
+    check_rgb_shape(image, channel_dim=-3, num_dims={3} if backend == "numpy" else {3, 4})
 
     h_lightness, h_color = (float(h), float(h)) if isinstance(h, (int, float)) else (float(h[0]), float(h[1]))
     if h_lightness <= 0 or h_color <= 0:
@@ -339,9 +322,9 @@ def non_local_means(
         template_window_size=template_window_size,
         search_window_size=search_window_size,
     )
-    if isinstance(image, np.ndarray):
+    if backend == "numpy":
         # OpenCV needs uint8, so float32 input is rounded to whole numbers first
-        src = np.rint(image).astype(np.uint8) if is_float32 else image
+        src = np.rint(image).astype(np.uint8) if image.dtype == np.float32 else image
         return _nlm_opencv(src, **kwargs).astype(image.dtype)
 
     batch = image if image.ndim == 4 else image.unsqueeze(0)

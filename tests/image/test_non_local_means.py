@@ -167,7 +167,7 @@ def test_float32_out_of_bounds_raises(value: float, to_input) -> None:
     image = np.full((3, 32, 32), 128.0, dtype=np.float32)
     image[1, 5, 7] = value
 
-    with pytest.raises(ValueError, match=r"must be in \[0, 255\]"):
+    with pytest.raises(ValueError, match=r"\[0, 255\]"):
         non_local_means(to_input(image))
 
 
@@ -213,12 +213,12 @@ def test_numpy_float32_is_rounded_for_opencv() -> None:
     ids=["numpy-float64", "numpy-int32", "tensor-float64", "tensor-float16", "tensor-int32"],
 )
 def test_unsupported_dtype_raises(image: np.ndarray | torch.Tensor) -> None:
-    with pytest.raises(TypeError, match="dtype must be uint8"):
+    with pytest.raises(TypeError, match="uint8 or float32"):
         non_local_means(image)
 
 
 def test_unsupported_type_raises() -> None:
-    with pytest.raises(TypeError, match="not supported"):
+    with pytest.raises(TypeError, match="all numpy arrays or all torch tensors"):
         non_local_means([[[0]]])  # type: ignore[arg-type]
 
 
@@ -233,7 +233,7 @@ def test_unsupported_type_raises() -> None:
     ids=["numpy-hwc", "numpy-batched", "tensor-one-channel", "tensor-batched-four-channels"],
 )
 def test_invalid_shape_raises(image: np.ndarray | torch.Tensor) -> None:
-    with pytest.raises(ValueError, match="must be of shape"):
+    with pytest.raises(ValueError, match="3 channels"):
         non_local_means(image)
 
 

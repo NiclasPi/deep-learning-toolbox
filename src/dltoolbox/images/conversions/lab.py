@@ -1,4 +1,7 @@
-"""Color conversions in PyTorch that match OpenCV's 8-bit ``cvtColor`` bit-exactly.
+"""Linear RGB to and from 8-bit Lab in PyTorch, bit-exactly like OpenCV's ``cvtColor``.
+
+Lab is the CIE 1976 L*a*b* color space (CIELAB): ``L`` is lightness from 0 (black) to 100 (white),
+``a`` runs from green (negative) to red (positive), and ``b`` from blue (negative) to yellow (positive).
 
 OpenCV converts 8-bit images to and from Lab with integer arithmetic and lookup tables
 (``RGB2Lab_b`` and ``Lab2RGBinteger`` in
@@ -9,6 +12,8 @@ lookup tables are built in float32, like OpenCV's software floats.
 
 import numpy as np
 import torch
+
+from dltoolbox.images.conversions._utils import check_8bit, check_rgb_shape
 
 # RGB (D65) <-> XYZ constants as used by OpenCV's cvtColor
 _RGB_TO_XYZ = ((0.412453, 0.357580, 0.180423), (0.212671, 0.715160, 0.072169), (0.019334, 0.119193, 0.950227))
@@ -80,18 +85,38 @@ def _descale(x: torch.Tensor, shift: int) -> torch.Tensor:
     return (x + (1 << (shift - 1))) >> shift
 
 
+def _check_input(x: torch.Tensor) -> None:
+    """Check that ``x`` is an 8-bit tensor of shape (3, H, W) or (B, 3, H, W)."""
+    if not isinstance(x, torch.Tensor):
+        raise TypeError(f"Expected a torch tensor, got {type(x).__name__}")
+    check_rgb_shape(x, channel_dim=-3, num_dims={3, 4})
+    check_8bit(x)
+
+
 def rgb_to_lab(rgb: torch.Tensor) -> torch.Tensor:
-    """Convert RGB in [0, 255] of shape (B, 3, H, W) to 8-bit Lab like OpenCV's ``COLOR_LRGB2Lab``.
+    """Convert RGB to 8-bit Lab like OpenCV's ``COLOR_LRGB2Lab``.
 
     The result equals OpenCV's for uint8 input. The RGB values are treated as linear, without sRGB
     gamma. Float input is rounded to whole numbers first, as OpenCV's 8-bit conversion takes integers.
-    The Lab values use OpenCV's 8-bit encoding (L * 255 / 100, a + 128 and b + 128) and are returned as
-    integer-valued float32.
+
+    Args:
+        rgb: RGB of shape (3, H, W) or (B, 3, H, W), either uint8 or float32 with values in [0, 255].
+
+    Returns:
+        Lab of the same shape and device in OpenCV's 8-bit encoding (L * 255 / 100, a + 128 and
+        b + 128), as integer-valued float32 in [0, 255].
+
+    Raises:
+        TypeError: If ``rgb`` is not a torch tensor, or its dtype is neither uint8 nor float32.
+        ValueError: If ``rgb`` is not of shape (3, H, W) or (B, 3, H, W), or a float32 ``rgb`` has
+            values outside [0, 255], including NaN.
     """
+    _check_input(rgb)
     if rgb.is_floating_point():
         rgb = rgb.round()
+
     cbrt_table = _CBRT_TABLE.to(rgb.device)
-    r, g, b = (rgb.to(torch.int32) << _GAMMA_SHIFT).unbind(dim=1)
+    r, g, b = (rgb.to(torch.int32) << _GAMMA_SHIFT).unbind(dim=-3)
     fx, fy, fz = (cbrt_table[_descale(c0 * r + c1 * g + c2 * b, _LAB_SHIFT)] for c0, c1, c2 in _RGB_TO_XYZ_FIXED)
     del r, g, b
 
@@ -100,23 +125,39 @@ def rgb_to_lab(rgb: torch.Tensor) -> torch.Tensor:
     ab_shift = 128 * (1 << _LAB_SHIFT2)
     # channel by channel into the output to keep memory low
     lab = torch.empty(rgb.shape, dtype=torch.float32, device=rgb.device)
-    lab[:, 0] = _descale(l_scale * fy + l_shift, _LAB_SHIFT2)
-    lab[:, 1] = _descale(500 * (fx - fy) + ab_shift, _LAB_SHIFT2)
-    lab[:, 2] = _descale(200 * (fy - fz) + ab_shift, _LAB_SHIFT2)
+    lab[..., 0, :, :] = _descale(l_scale * fy + l_shift, _LAB_SHIFT2)
+    lab[..., 1, :, :] = _descale(500 * (fx - fy) + ab_shift, _LAB_SHIFT2)
+    lab[..., 2, :, :] = _descale(200 * (fy - fz) + ab_shift, _LAB_SHIFT2)
     return lab.clamp_(0, 255)
 
 
 def lab_to_rgb(lab: torch.Tensor) -> torch.Tensor:
-    """Convert 8-bit Lab of shape (B, 3, H, W) to uint8 RGB like OpenCV's ``COLOR_Lab2LRGB``.
+    """Convert 8-bit Lab to uint8 RGB like OpenCV's ``COLOR_Lab2LRGB``.
 
-    The result equals OpenCV's. The Lab values are whole numbers in [0, 255] in OpenCV's 8-bit encoding,
-    of any dtype. The RGB values are linear, without sRGB gamma.
+    The result equals OpenCV's for uint8 input. The RGB values are linear, without sRGB gamma. Float
+    input is rounded to whole numbers first, as OpenCV's 8-bit conversion takes integers.
+
+    Args:
+        lab: Lab of shape (3, H, W) or (B, 3, H, W) in OpenCV's 8-bit encoding (L * 255 / 100, a + 128
+            and b + 128), either uint8 or float32 with values in [0, 255].
+
+    Returns:
+        RGB of the same shape and device as uint8.
+
+    Raises:
+        TypeError: If ``lab`` is not a torch tensor, or its dtype is neither uint8 nor float32.
+        ValueError: If ``lab`` is not of shape (3, H, W) or (B, 3, H, W), or a float32 ``lab`` has
+            values outside [0, 255], including NaN.
     """
+    _check_input(lab)
+    if lab.is_floating_point():
+        lab = lab.round()
+
     l_to_y_table = _L_TO_Y_TABLE.to(lab.device)
     ab_to_xz_table = _AB_TO_XZ_TABLE.to(lab.device)
     base = 1 << _BASE_SHIFT
 
-    l, a, b = lab.to(torch.int32).unbind(dim=1)  # noqa: E741
+    l, a, b = lab.to(torch.int32).unbind(dim=-3)  # noqa: E741
     y, fy = l_to_y_table[l].unbind(dim=-1)
     # OpenCV's integer approximations of a * BASE / 500 and b * BASE / 200, without the +128 offsets
     a_div = ((5 * a * 53687 + (1 << 7)) >> 13) - 128 * base // 500
@@ -132,5 +173,5 @@ def lab_to_rgb(lab: torch.Tensor) -> torch.Tensor:
     rgb = torch.empty(lab.shape, dtype=torch.uint8, device=lab.device)
     for i, (c0, c1, c2) in enumerate(_XYZ_TO_RGB_FIXED):
         channel = _descale(c0 * x + c1 * y + c2 * z, shift).clamp_(0, max_rgb)
-        rgb[:, i] = (channel * 255) >> _INV_GAMMA_SHIFT
+        rgb[..., i, :, :] = (channel * 255) >> _INV_GAMMA_SHIFT
     return rgb

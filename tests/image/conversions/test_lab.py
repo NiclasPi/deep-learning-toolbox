@@ -1,9 +1,11 @@
+from collections.abc import Callable
+
 import cv2
 import numpy as np
 import pytest
 import torch
 
-from dltoolbox.images._conversions import lab_to_rgb, rgb_to_lab
+from dltoolbox.images.conversions.lab import lab_to_rgb, rgb_to_lab
 
 
 @pytest.fixture(scope="module")
@@ -61,3 +63,52 @@ def test_lab_to_rgb(fixture_name: str, request: pytest.FixtureRequest) -> None:
     assert rgb.shape == lab.shape
     assert rgb.dtype == torch.uint8
     torch.testing.assert_close(rgb, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("convert", [rgb_to_lab, lab_to_rgb])
+def test_unbatched_matches_batched(convert: Callable[[torch.Tensor], torch.Tensor], image: torch.Tensor) -> None:
+    expected = convert(image[None])[0]
+
+    actual = convert(image)
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("offset", [-0.4, 0.4])
+def test_lab_to_rgb_rounds_floats(offset: float, image: torch.Tensor) -> None:
+    lab = rgb_to_lab(image)
+    expected = lab_to_rgb(lab)
+
+    rgb = lab_to_rgb((lab + offset).clamp(0, 255))
+
+    torch.testing.assert_close(rgb, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("convert", [rgb_to_lab, lab_to_rgb])
+def test_numpy_input_raises(convert: Callable[[torch.Tensor], torch.Tensor]) -> None:
+    with pytest.raises(TypeError, match="torch tensor"):
+        convert(np.zeros((3, 8, 8), dtype=np.uint8))
+
+
+@pytest.mark.parametrize("convert", [rgb_to_lab, lab_to_rgb])
+@pytest.mark.parametrize("shape", [(4, 8, 8), (8, 8, 3), (8, 8), (1, 1, 3, 8, 8)])
+def test_invalid_shape_raises(shape: tuple[int, ...], convert: Callable[[torch.Tensor], torch.Tensor]) -> None:
+    with pytest.raises(ValueError, match="3 channels"):
+        convert(torch.zeros(shape, dtype=torch.uint8))
+
+
+@pytest.mark.parametrize("convert", [rgb_to_lab, lab_to_rgb])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64, torch.int32])
+def test_invalid_dtype_raises(dtype: torch.dtype, convert: Callable[[torch.Tensor], torch.Tensor]) -> None:
+    with pytest.raises(TypeError, match="uint8 or float32"):
+        convert(torch.zeros((3, 8, 8), dtype=dtype))
+
+
+@pytest.mark.parametrize("convert", [rgb_to_lab, lab_to_rgb])
+@pytest.mark.parametrize("value", [-1.0, 256.0, float("nan")], ids=["below", "above", "nan"])
+def test_float32_out_of_range_raises(value: float, convert: Callable[[torch.Tensor], torch.Tensor]) -> None:
+    data = torch.zeros((3, 8, 8), dtype=torch.float32)
+    data[0, 0, 0] = value
+
+    with pytest.raises(ValueError, match=r"\[0, 255\]"):
+        convert(data)
