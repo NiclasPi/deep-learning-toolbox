@@ -64,16 +64,18 @@ __device__ __forceinline__ int reference_position(int i, int margin, int size, i
 constexpr int kPatch = 8;
 constexpr int kPatchArea = kPatch * kPatch;
 
-// In-place separable 2D transform Y = M X M^T of a row-major 8x8 patch, rows first. Each output is
-// sum_k M[i][k] * x[k], summed sequentially over k from the first product, like transform_2d in
-// _bm3d_constants. `m` is the row-major 8x8 matrix; as a kernel parameter, its elements are constant-bank
-// operands of the multiplications and need no registers.
-template <bool Exact>
-__device__ __forceinline__ void transform_2d(float (&x)[kPatchArea], const float (&m)[kPatchArea]) {
+// The separable 2D transform Y = M X M^T of transform_2d in _bm3d_constants runs as two passes, rows first,
+// so that a patch can be split across lanes between them. Each output is sum_k M[i][k] * t[k], summed
+// sequentially over k from the first product. `m` is the row-major 8x8 matrix; as a kernel parameter, its
+// elements are constant-bank operands of the multiplications and need no registers.
+
+// Row pass, in place, on Rows full rows of a patch, stored x[r * kPatch + c].
+template <bool Exact, int Rows>
+__device__ __forceinline__ void transform_rows(float (&x)[Rows * kPatch], const float (&m)[kPatchArea]) {
   using A = Arith<Exact>;
   float t[kPatch];
 #pragma unroll
-  for (int r = 0; r < kPatch; ++r) {
+  for (int r = 0; r < Rows; ++r) {
 #pragma unroll
     for (int k = 0; k < kPatch; ++k) {
       t[k] = x[r * kPatch + k];
@@ -88,11 +90,18 @@ __device__ __forceinline__ void transform_2d(float (&x)[kPatchArea], const float
       x[r * kPatch + i] = acc;
     }
   }
+}
+
+// Column pass, in place, on Columns full columns of a patch, stored x[r * Columns + j] for row r.
+template <bool Exact, int Columns>
+__device__ __forceinline__ void transform_columns(float (&x)[kPatch * Columns], const float (&m)[kPatchArea]) {
+  using A = Arith<Exact>;
+  float t[kPatch];
 #pragma unroll
-  for (int j = 0; j < kPatch; ++j) {
+  for (int j = 0; j < Columns; ++j) {
 #pragma unroll
     for (int k = 0; k < kPatch; ++k) {
-      t[k] = x[k * kPatch + j];
+      t[k] = x[k * Columns + j];
     }
 #pragma unroll
     for (int i = 0; i < kPatch; ++i) {
@@ -101,7 +110,7 @@ __device__ __forceinline__ void transform_2d(float (&x)[kPatchArea], const float
       for (int k = 1; k < kPatch; ++k) {
         acc = A::madd(m[i * kPatch + k], t[k], acc);
       }
-      x[i * kPatch + j] = acc;
+      x[i * Columns + j] = acc;
     }
   }
 }
@@ -109,24 +118,29 @@ __device__ __forceinline__ void transform_2d(float (&x)[kPatchArea], const float
 // float32(1 / sqrt(2)), as the reference rounds it
 __device__ __forceinline__ float inv_sqrt2() { return __int_as_float(0x3f3504f3); }
 
+// One butterfly of a Haar level: the low position of a pair becomes (x + partner) * c, the high one
+// (partner - x) * c. The difference is computed as (-x) + partner, which IEEE 754 rounds identically, so
+// that both positions share one addition; the exact variant would otherwise branch per element.
+template <bool Exact>
+__device__ __forceinline__ float haar_butterfly(float x, float partner, bool low, bool active) {
+  using A = Arith<Exact>;
+  const float y = A::mul(A::add(low ? x : -x, partner), inv_sqrt2());
+  return active ? y : x;
+}
+
 // Orthonormal full dyadic Haar transform across the lanes of a group, like haar_forward in
 // _bm3d_constants: lane `slot` holds group position `slot` of a group of size `n` (a power of two
 // <= Width). At level h, positions i and i + h (i a multiple of 2h) become (a + b) * c and (a - b) * c.
 // All 32 lanes of the warp must call it; lanes with slot >= n only take part in the shuffles.
 template <bool Exact, int Width, int Values>
 __device__ __forceinline__ void haar_forward(float (&x)[Values], int slot, int n) {
-  using A = Arith<Exact>;
-  const float c = inv_sqrt2();
 #pragma unroll
   for (int h = 1; h < Width; h *= 2) {
     const bool active = h < n && slot % h == 0;
     const bool low = slot % (2 * h) == 0;
 #pragma unroll
     for (int e = 0; e < Values; ++e) {
-      const float partner = __shfl_xor_sync(kFullMask, x[e], h);
-      if (active) {
-        x[e] = low ? A::mul(A::add(x[e], partner), c) : A::mul(A::sub(partner, x[e]), c);
-      }
+      x[e] = haar_butterfly<Exact>(x[e], __shfl_xor_sync(kFullMask, x[e], h), low, active);
     }
   }
 }
@@ -134,18 +148,13 @@ __device__ __forceinline__ void haar_forward(float (&x)[Values], int slot, int n
 // Inverse of haar_forward: levels in reverse order with a = (s + d) * c and b = (s - d) * c.
 template <bool Exact, int Width, int Values>
 __device__ __forceinline__ void haar_inverse(float (&x)[Values], int slot, int n) {
-  using A = Arith<Exact>;
-  const float c = inv_sqrt2();
 #pragma unroll
   for (int h = Width / 2; h >= 1; h /= 2) {
     const bool active = h < n && slot % h == 0;
     const bool low = slot % (2 * h) == 0;
 #pragma unroll
     for (int e = 0; e < Values; ++e) {
-      const float partner = __shfl_xor_sync(kFullMask, x[e], h);
-      if (active) {
-        x[e] = low ? A::mul(A::add(x[e], partner), c) : A::mul(A::sub(partner, x[e]), c);
-      }
+      x[e] = haar_butterfly<Exact>(x[e], __shfl_xor_sync(kFullMask, x[e], h), low, active);
     }
   }
 }
