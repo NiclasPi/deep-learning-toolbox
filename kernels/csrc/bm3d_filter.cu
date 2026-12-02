@@ -12,6 +12,22 @@ using bm3d::kPatch;
 using bm3d::kPatchArea;
 
 constexpr int kChannels = 3;
+// Each patch is split across a pair of threads: half 0 holds rows 0-3 and half 1 rows 4-7 for the row
+// pass, then half 0 columns 0-3 and half 1 columns 4-7 for the column pass and everything after it.
+constexpr int kHalf = kPatch / 2;
+constexpr int kHalfArea = kPatchArea / 2;
+constexpr int kBlockThreads = 256;
+// Floats of a pair's tile: its patch plus 4 floats of padding, so that the float4 accesses of 8 consecutive
+// lanes hit distinct banks. The padding also passes scalars between the two halves.
+constexpr int kTileStride = kPatchArea + 4;
+
+// Pixels of the shared-memory accumulators per block. They cover the bounding box of the patches of the
+// block's consecutive groups within one row of reference blocks: 46 x 67 pixels for 8 groups of 16 and
+// 46 x 55 for 4 groups of 32 (search radius 19, step 3). At 48.25 KiB, two blocks fit in an SM's 100 KiB.
+constexpr int kCapacity = 3088;
+constexpr int kSharedBytes = 2 * kCapacity * static_cast<int>(sizeof(unsigned long long));
+static_assert(kSharedBytes >= kBlockThreads / 2 * kTileStride * static_cast<int>(sizeof(float)),
+              "the accumulators must hold the tiles of all pairs");
 
 // Constants of a filter launch, passed by value: kernel parameters live in the constant bank, from where the
 // multiplications read them directly, without registers or shared-memory loads.
@@ -22,42 +38,131 @@ struct Constants {
   float per_channel[kChannels];  // hard thresholds of step 1, noise variances of step 2
 };
 
-template <int GroupLanes>
-__device__ __forceinline__ void load_patch(float (&x)[kPatchArea], const float* __restrict__ canvas, int64_t base,
-                                           int width, bool holds_patch) {
+// Loads the half's 4 rows of a patch, x[i * kPatch + c]; `base` is the position of the half's first row.
+__device__ __forceinline__ void load_rows(float (&x)[kHalfArea], const float* __restrict__ canvas, int64_t base,
+                                          int width, bool holds_patch) {
 #pragma unroll
-  for (int r = 0; r < kPatch; ++r) {
+  for (int i = 0; i < kHalf; ++i) {
 #pragma unroll
     for (int c = 0; c < kPatch; ++c) {
-      x[r * kPatch + c] = holds_patch ? __ldg(canvas + base + r * width + c) : 0.0f;
+      x[i * kPatch + c] = holds_patch ? __ldg(canvas + base + i * width + c) : 0.0f;
     }
   }
 }
 
-// Collaborative filtering and aggregation of both BM3D steps. One group per GroupLanes lanes: lane
-// `slot` of the segment holds patch `slot` of the group. Step 1 (Wiener = false) hard-thresholds the
-// spectrum of `noisy`; step 2 (Wiener = true) scales it by Wiener coefficients from the spectrum of `basic`.
-template <bool Wiener>
-__host__ __device__ constexpr int threads_per_block() {
-  // step 2 stages its Wiener coefficients in shared memory, 64 floats per thread; 256 threads measured slower
-  return Wiener ? 128 : 256;
+// Barrier of the two threads of a pair: the same warp for groups of 16, two warps for groups of 32.
+template <int GroupLanes>
+__device__ __forceinline__ void pair_sync() {
+  if constexpr (GroupLanes == bm3d::kWarpSize) {
+    __syncthreads();
+  } else {
+    __syncwarp();
+  }
 }
 
-// Pixels of the shared-memory accumulators per block. They cover the bounding box of the patches of the
-// block's consecutive groups within one row of reference blocks: 46 x 91 pixels for 16 groups of step 1
-// and 46 x 55 for 4 groups of step 2 (search radius 19, step 3). Step 2 also stages its Wiener coefficients
-// in this memory, which needs 64 floats per thread.
-template <bool Wiener>
-__host__ __device__ constexpr int accumulator_capacity() {
-  return Wiener ? 2560 : 4224;
+// Moves the pair's patch from rows (x[i * kPatch + c], row kHalf * half + i) to columns (x[r * kHalf + j],
+// column kHalf * half + j) through the pair's row-major tile. All threads of the block must call it.
+template <int GroupLanes>
+__device__ __forceinline__ void rows_to_columns(float (&x)[kHalfArea], float* tile, int half) {
+#pragma unroll
+  for (int i = 0; i < kHalf; ++i) {
+#pragma unroll
+    for (int c = 0; c < kPatch; c += 4) {
+      const int e = i * kPatch + c;
+      *reinterpret_cast<float4*>(tile + (kHalf * half + i) * kPatch + c) =
+          make_float4(x[e], x[e + 1], x[e + 2], x[e + 3]);
+    }
+  }
+  pair_sync<GroupLanes>();
+#pragma unroll
+  for (int r = 0; r < kPatch; ++r) {
+    const float4 v = *reinterpret_cast<const float4*>(tile + r * kPatch + kHalf * half);
+    x[r * kHalf] = v.x;
+    x[r * kHalf + 1] = v.y;
+    x[r * kHalf + 2] = v.z;
+    x[r * kHalf + 3] = v.w;
+  }
+  pair_sync<GroupLanes>();
 }
 
-template <bool Wiener>
-constexpr int shared_bytes() {
-  return 2 * accumulator_capacity<Wiener>() * static_cast<int>(sizeof(unsigned long long));
+// Inverse of rows_to_columns.
+template <int GroupLanes>
+__device__ __forceinline__ void columns_to_rows(float (&x)[kHalfArea], float* tile, int half) {
+#pragma unroll
+  for (int r = 0; r < kPatch; ++r) {
+    *reinterpret_cast<float4*>(tile + r * kPatch + kHalf * half) =
+        make_float4(x[r * kHalf], x[r * kHalf + 1], x[r * kHalf + 2], x[r * kHalf + 3]);
+  }
+  pair_sync<GroupLanes>();
+#pragma unroll
+  for (int i = 0; i < kHalf; ++i) {
+#pragma unroll
+    for (int c = 0; c < kPatch; c += 4) {
+      const int e = i * kPatch + c;
+      const float4 v = *reinterpret_cast<const float4*>(tile + (kHalf * half + i) * kPatch + c);
+      x[e] = v.x;
+      x[e + 1] = v.y;
+      x[e + 2] = v.z;
+      x[e + 3] = v.w;
+    }
+  }
+  pair_sync<GroupLanes>();
 }
-static_assert(shared_bytes<true>() >= kPatchArea * threads_per_block<true>() * static_cast<int>(sizeof(float)),
-              "the step 2 accumulators must hold the staged Wiener coefficients");
+
+// The half's part of the 3D spectrum of a patch: the 2D transform with `forward`, then Haar across the group.
+// Returns the half's columns, x[r * kHalf + j]. All threads of the block must call it.
+template <bool Exact, int GroupLanes>
+__device__ __forceinline__ void forward_spectrum(float (&x)[kHalfArea], const float* __restrict__ canvas,
+                                                 int64_t half_base, int width, bool holds_patch,
+                                                 const float (&forward)[kPatchArea], float* tile, int half,
+                                                 int slot, int n) {
+  load_rows(x, canvas, half_base, width, holds_patch);
+  bm3d::transform_rows<Exact, kHalf>(x, forward);
+  rows_to_columns<GroupLanes>(x, tile, half);
+  bm3d::transform_columns<Exact, kHalf>(x, forward);
+  bm3d::haar_forward<Exact, GroupLanes>(x, slot, n);
+}
+
+// Sum of w^2 over the pair's whole patch, w in columns as after rows_to_columns, summed sequentially in
+// raster order like the reference; both threads of the pair compute it. All threads of the block must call it.
+template <bool Exact, int GroupLanes>
+__device__ __forceinline__ float patch_norm2(const float (&w)[kHalfArea], float* tile, int half) {
+  using A = Arith<Exact>;
+#pragma unroll
+  for (int r = 0; r < kPatch; ++r) {
+    *reinterpret_cast<float4*>(tile + r * kPatch + kHalf * half) =
+        make_float4(w[r * kHalf], w[r * kHalf + 1], w[r * kHalf + 2], w[r * kHalf + 3]);
+  }
+  pair_sync<GroupLanes>();
+  float norm2 = 0.0f;
+#pragma unroll
+  for (int e = 0; e < kPatchArea; e += 4) {
+    const float4 v = *reinterpret_cast<const float4*>(tile + e);
+    norm2 = e == 0 ? A::mul(v.x, v.x) : A::madd(v.x, v.x, norm2);
+    norm2 = A::madd(v.y, v.y, norm2);
+    norm2 = A::madd(v.z, v.z, norm2);
+    norm2 = A::madd(v.w, v.w, norm2);
+  }
+  pair_sync<GroupLanes>();
+  return norm2;
+}
+
+// Sum of an int over the 2 * GroupLanes threads of a group, returned to all of them. All threads of the
+// block must call it.
+template <int GroupLanes>
+__device__ __forceinline__ int group_sum(int value, float* tile, int half) {
+  value = bm3d::segment_sum<GroupLanes>(value);
+  if constexpr (GroupLanes == bm3d::kWarpSize) {
+    int* scalars = reinterpret_cast<int*>(tile + kPatchArea);
+    scalars[half] = value;
+    __syncthreads();
+    value += scalars[1 - half];
+    __syncthreads();
+  } else {
+    value += __shfl_xor_sync(bm3d::kFullMask, value, GroupLanes);
+  }
+  return value;
+}
 
 // Adds `value` modulo 2^64 to the sum at `i` of a shared array of Capacity low words followed by Capacity
 // high words: the old low word tells whether the low addition carries into the high word. sm_89 has native
@@ -75,35 +180,45 @@ __device__ __forceinline__ unsigned long long shared_value(const unsigned* sums,
   return (static_cast<unsigned long long>(sums[Capacity + i]) << 32) | sums[i];
 }
 
+// Width and pixel count of a block's box {min y, min x, max y, max x}. The filter kernel reads them from
+// shared memory where it needs them, instead of keeping them in registers through its channel loop.
+__device__ __forceinline__ int box_width(const int* box) { return box[3] + kPatch - box[1]; }
+__device__ __forceinline__ int box_size(const int* box) { return (box[2] + kPatch - box[0]) * box_width(box); }
+
+// Collaborative filtering and aggregation of both BM3D steps. One group per 2 * GroupLanes threads: the
+// thread pair of `slot` holds patch `slot` of the group, one half each. The halves are two lane segments of
+// one warp for groups of 16 and two warps for groups of 32, so the Haar butterflies across the group stay
+// warp shuffles. Step 1 (Wiener = false) hard-thresholds the spectrum of `noisy`; step 2 (Wiener = true)
+// scales it by Wiener coefficients from the spectrum of `basic`.
 template <bool Exact, int GroupLanes, bool Wiener>
-__global__ void __launch_bounds__(threads_per_block<Wiener>(), Wiener ? 2 : 1)
+__global__ void __launch_bounds__(kBlockThreads, 2)
     filter_kernel(const float* __restrict__ noisy, const float* __restrict__ basic,
                   const int32_t* __restrict__ indices, unsigned long long* __restrict__ numerator,
                   unsigned long long* __restrict__ denominator, int height, int width, int64_t num_groups,
                   int num_refs, const Constants constants) {
   using A = Arith<Exact>;
-  constexpr int kBlockThreads = threads_per_block<Wiener>();
-  constexpr int kCapacity = accumulator_capacity<Wiener>();
   __shared__ int box[4];  // min y, min x, max y, max x of the block's patch positions
-  // numerator and denominator accumulators of the block's bounding box, row-major; step 2 first stages each
-  // thread's Wiener coefficients here, element-major so that neighboring threads use neighboring banks
-  // (keeping them in registers next to the noisy spectrum spills)
+  // numerator and denominator accumulators of the block's bounding box, row-major; during filtering, the
+  // tiles of the pairs
   extern __shared__ unsigned long long accumulators[];
   // each 64-bit sum is two 32-bit words, low words first, since sm_89 has native shared atomics for 32 bits only
   unsigned* local_numerator = reinterpret_cast<unsigned*>(accumulators);
   unsigned* local_denominator = local_numerator + 2 * kCapacity;
-  float* staged = reinterpret_cast<float*>(accumulators);
   if (threadIdx.x == 0) {
     box[0] = box[1] = INT_MAX;
     box[2] = box[3] = -1;
   }
   __syncthreads();
 
-  constexpr int kGroupsPerBlock = kBlockThreads / GroupLanes;
+  constexpr int kGroupThreads = 2 * GroupLanes;
+  constexpr int kGroupsPerBlock = kBlockThreads / kGroupThreads;
   const int lane = threadIdx.x % bm3d::kWarpSize;
-  const int slot = lane % GroupLanes;
+  const int slot = threadIdx.x % GroupLanes;
+  const int half = threadIdx.x / GroupLanes % 2;
   const int segment_base = lane / GroupLanes * GroupLanes;
-  const int64_t group = static_cast<int64_t>(blockIdx.x) * kGroupsPerBlock + threadIdx.x / GroupLanes;
+  const int local_group = threadIdx.x / kGroupThreads;
+  float* tile = reinterpret_cast<float*>(accumulators) + (local_group * GroupLanes + slot) * kTileStride;
+  const int64_t group = static_cast<int64_t>(blockIdx.x) * kGroupsPerBlock + local_group;
   const bool group_exists = group < num_groups;
   const int position = group_exists ? indices[group * GroupLanes + slot] : -1;
   const bool holds_patch = position >= 0;
@@ -127,38 +242,44 @@ __global__ void __launch_bounds__(threads_per_block<Wiener>(), Wiener ? 2 : 1)
   __syncthreads();
   const int box_y = box[0];
   const int box_x = box[1];
-  const int box_width = box[3] + kPatch - box_x;
-  const int box_size = (box[2] + kPatch - box_y) * box_width;
   const int64_t first_group = static_cast<int64_t>(blockIdx.x) * kGroupsPerBlock;
   const int64_t last_group = min(first_group + kGroupsPerBlock, num_groups) - 1;
-  const bool aggregate_locally = box[2] >= 0 && box_size <= kCapacity && first_group / num_refs == last_group / num_refs;
-  const int64_t block_batch_offset = first_group / num_refs * kChannels * plane;
+  const bool aggregate_locally =
+      box[2] >= 0 && box_size(box) <= kCapacity && first_group / num_refs == last_group / num_refs;
+  // computed once to keep few values live through the channel loop: the patch's offset in channel 0, the
+  // half's first accumulator, and the block's image
+  const int64_t patch_offset = batch_offset + static_cast<int64_t>(py) * width + px;
+  const int local_base = (py - box_y) * box_width(box) + (px - box_x) + kHalf * half;
+  const int block_image = static_cast<int>(first_group / num_refs);
 
   // not unrolled: three copies of the filtering need more registers than are available
 #pragma unroll 1
   for (int channel = 0; channel < kChannels; ++channel) {
-    const int64_t base = batch_offset + channel * plane + static_cast<int64_t>(py) * width + px;
+    const int64_t base = patch_offset + channel * plane;
+    const int64_t half_base = base + static_cast<int64_t>(kHalf * half) * width;
     // a select, not an indexed load, keeps the parameters out of local memory
     const float channel_value =
         channel == 0 ? constants.per_channel[0]
                      : (channel == 1 ? constants.per_channel[1] : constants.per_channel[2]);
-    float x[kPatchArea];
+    // the half's rows until rows_to_columns, then its columns, x[r * kHalf + j]
+    float x[kHalfArea];
     float weight;
+    forward_spectrum<Exact, GroupLanes>(x, noisy, half_base, width, holds_patch, constants.forward, tile, half,
+                                        slot, n);
     if constexpr (Wiener) {
-      // Wiener coefficients from the basic estimate, W = B^2 / (B^2 + sigma^2)
-      float w[kPatchArea];
-      load_patch<GroupLanes>(w, basic, base, width, holds_patch);
-      bm3d::transform_2d<Exact>(w, constants.forward);
-      bm3d::haar_forward<Exact, GroupLanes>(w, slot, n);
+      // Wiener coefficients from the basic estimate, W = B^2 / (B^2 + sigma^2), applied as they are computed,
+      // so that only the noisy spectrum stays live while the tile holds W for its norm
+      float w[kHalfArea];
+      forward_spectrum<Exact, GroupLanes>(w, basic, half_base, width, holds_patch, constants.forward, tile, half,
+                                          slot, n);
       const float sigma2 = channel_value;
-      float norm2 = 0.0f;
 #pragma unroll
-      for (int e = 0; e < kPatchArea; ++e) {
+      for (int e = 0; e < kHalfArea; ++e) {
         const float energy = A::mul(w[e], w[e]);
-        const float coefficient = A::div(energy, A::add(energy, sigma2));
-        staged[e * kBlockThreads + threadIdx.x] = coefficient;
-        norm2 = e == 0 ? A::mul(coefficient, coefficient) : A::madd(coefficient, coefficient, norm2);
+        w[e] = A::div(energy, A::add(energy, sigma2));
+        x[e] = A::mul(w[e], x[e]);
       }
+      float norm2 = patch_norm2<Exact, GroupLanes>(w, tile, half);
       norm2 = holds_patch ? norm2 : 0.0f;
       // fold across the group like fold_sum: the lower half adds the upper half
 #pragma unroll
@@ -170,36 +291,29 @@ __global__ void __launch_bounds__(threads_per_block<Wiener>(), Wiener ? 2 : 1)
       }
       norm2 = __shfl_sync(bm3d::kFullMask, norm2, segment_base);
       weight = A::div(1.0f, fmaxf(norm2, 1.0f));
-
-      load_patch<GroupLanes>(x, noisy, base, width, holds_patch);
-      bm3d::transform_2d<Exact>(x, constants.forward);
-      bm3d::haar_forward<Exact, GroupLanes>(x, slot, n);
-#pragma unroll
-      for (int e = 0; e < kPatchArea; ++e) {
-        x[e] = A::mul(staged[e * kBlockThreads + threadIdx.x], x[e]);
-      }
     } else {
-      load_patch<GroupLanes>(x, noisy, base, width, holds_patch);
-      bm3d::transform_2d<Exact>(x, constants.forward);
-      bm3d::haar_forward<Exact, GroupLanes>(x, slot, n);
       const float threshold = channel_value;
       int retained = 0;
 #pragma unroll
-      for (int e = 0; e < kPatchArea; ++e) {
+      for (int e = 0; e < kHalfArea; ++e) {
         const bool keep = fabsf(x[e]) > threshold;
         retained += keep && holds_patch;
         x[e] = keep ? x[e] : 0.0f;
       }
-      retained = bm3d::segment_sum<GroupLanes>(retained);
+      retained = group_sum<GroupLanes>(retained, tile, half);
       weight = retained > 0 ? A::div(1.0f, static_cast<float>(retained)) : 1.0f;
     }
 
     bm3d::haar_inverse<Exact, GroupLanes>(x, slot, n);
-    bm3d::transform_2d<Exact>(x, constants.inverse);
+    columns_to_rows<GroupLanes>(x, tile, half);
+    bm3d::transform_rows<Exact, kHalf>(x, constants.inverse);
+    rows_to_columns<GroupLanes>(x, tile, half);
+    bm3d::transform_columns<Exact, kHalf>(x, constants.inverse);
 
     if (aggregate_locally) {
-      __syncthreads();  // all threads are done with the staged Wiener coefficients
-      for (int i = threadIdx.x; i < box_size; i += kBlockThreads) {
+      __syncthreads();  // all threads are done with their tiles
+      const int size = box_size(box);
+      for (int i = threadIdx.x; i < size; i += kBlockThreads) {
         local_numerator[i] = 0;
         local_numerator[kCapacity + i] = 0;
         local_denominator[i] = 0;
@@ -207,35 +321,56 @@ __global__ void __launch_bounds__(threads_per_block<Wiener>(), Wiener ? 2 : 1)
       }
       __syncthreads();
     }
-    if (holds_patch) {
-      const int local_base = (py - box_y) * box_width + (px - box_x);
+    if (holds_patch && aggregate_locally) {
+      // an opaque copy of `half` keeps the compiler from hoisting the window selects below out of the channel
+      // loop, which would hold 32 registers through the filtering
+      int window_half;
+      asm volatile("mov.b32 %0, %1;" : "=r"(window_half) : "r"(half));
+      const int row_stride = box_width(box);
 #pragma unroll
       for (int r = 0; r < kPatch; ++r) {
 #pragma unroll
-        for (int c = 0; c < kPatch; ++c) {
-          const float weighted_window = A::mul(weight, constants.window[r * kPatch + c]);
-          const unsigned long long value = bm3d::to_fixed_point(A::mul(weighted_window, x[r * kPatch + c]));
-          const unsigned long long weight_value = bm3d::to_fixed_point(weighted_window);
-          if (aggregate_locally) {
-            const int pixel = local_base + r * box_width + c;
-            shared_add<kCapacity>(local_numerator, pixel, value);
-            shared_add<kCapacity>(local_denominator, pixel, weight_value);
-          } else {
-            const int64_t pixel = base + r * width + c;
-            atomicAdd(numerator + pixel, value);
-            atomicAdd(denominator + pixel, weight_value);
-          }
+        for (int j = 0; j < kHalf; ++j) {
+          // a select of two constant-bank operands; an indexed load would read two addresses per warp
+          const float window =
+              window_half == 0 ? constants.window[r * kPatch + j] : constants.window[r * kPatch + kHalf + j];
+          const float weighted_window = A::mul(weight, window);
+          const int pixel = local_base + r * row_stride + j;
+          shared_add<kCapacity>(local_numerator, pixel,
+                                bm3d::to_fixed_point(A::mul(weighted_window, x[r * kHalf + j])));
+          shared_add<kCapacity>(local_denominator, pixel, bm3d::to_fixed_point(weighted_window));
         }
+      }
+    } else if (holds_patch) {
+      // Global atomics, for the rare blocks whose box doesn't fit. The values go through the half's part of
+      // the tile, free here, so that a rolled loop with few registers adds them.
+      float* staged = tile + kHalfArea * half;
+#pragma unroll
+      for (int e = 0; e < kHalfArea; e += 4) {
+        *reinterpret_cast<float4*>(staged + e) = make_float4(x[e], x[e + 1], x[e + 2], x[e + 3]);
+      }
+      const int64_t global_base = base + kHalf * half;
+#pragma unroll 1
+      for (int e = 0; e < kHalfArea; ++e) {
+        const int r = e / kHalf;
+        const int j = e % kHalf;
+        const float weighted_window = A::mul(weight, constants.window[r * kPatch + kHalf * half + j]);
+        const int64_t pixel = global_base + r * width + j;
+        atomicAdd(numerator + pixel, bm3d::to_fixed_point(A::mul(weighted_window, staged[e])));
+        atomicAdd(denominator + pixel, bm3d::to_fixed_point(weighted_window));
       }
     }
     if (aggregate_locally) {
       __syncthreads();
       // every contribution has a positive weight, so pixels without one have a zero denominator
-      const int64_t plane_offset = block_batch_offset + channel * plane;
-      for (int i = threadIdx.x; i < box_size; i += kBlockThreads) {
+      const int64_t box_offset = (static_cast<int64_t>(block_image) * kChannels + channel) * plane +
+                                 static_cast<int64_t>(box[0]) * width + box[1];
+      const int size = box_size(box);
+      const int row_stride = box_width(box);
+      for (int i = threadIdx.x; i < size; i += kBlockThreads) {
         const unsigned long long weight_sum = shared_value<kCapacity>(local_denominator, i);
         if (weight_sum != 0) {
-          const int64_t pixel = plane_offset + static_cast<int64_t>(box_y + i / box_width) * width + box_x + i % box_width;
+          const int64_t pixel = box_offset + static_cast<int64_t>(i / row_stride) * width + i % row_stride;
           atomicAdd(numerator + pixel, shared_value<kCapacity>(local_numerator, i));
           atomicAdd(denominator + pixel, weight_sum);
         }
@@ -285,15 +420,14 @@ Constants make_constants(const float* transform, const float* inverse, const flo
 
 template <bool Exact, int GroupLanes, bool Wiener>
 cudaError_t launch_filter(const FilterArgs& a, cudaStream_t stream) {
-  constexpr int kBlockThreads = threads_per_block<Wiener>();
-  constexpr int kGroupsPerBlock = kBlockThreads / GroupLanes;
+  constexpr int kGroupsPerBlock = kBlockThreads / (2 * GroupLanes);
   const auto blocks = static_cast<unsigned>((a.num_groups + kGroupsPerBlock - 1) / kGroupsPerBlock);
   const cudaError_t error = cudaFuncSetAttribute(filter_kernel<Exact, GroupLanes, Wiener>,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes<Wiener>());
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
   if (error != cudaSuccess) {
     return error;
   }
-  filter_kernel<Exact, GroupLanes, Wiener><<<blocks, kBlockThreads, shared_bytes<Wiener>(), stream>>>(
+  filter_kernel<Exact, GroupLanes, Wiener><<<blocks, kBlockThreads, kSharedBytes, stream>>>(
       a.noisy, a.basic, a.indices, reinterpret_cast<unsigned long long*>(a.numerator),
       reinterpret_cast<unsigned long long*>(a.denominator), a.height, a.width, a.num_groups, a.num_refs, a.constants);
   return cudaGetLastError();
