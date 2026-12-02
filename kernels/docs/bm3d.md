@@ -16,7 +16,13 @@ Shared device code (arithmetic helpers, 2D transform, Haar butterflies, fixed-po
 
 ## How the kernels work
 
-- **Block matching:** one warp per reference block, 8 warps per thread block for a 2 x 4 tile of reference blocks. The thread block loads the union of the tile's search windows into shared memory. Each lane evaluates its candidates in chunks of 8, loading each reference pixel once per chunk. For selection, each lane keeps a sorted list of its 4 smallest keys (distance bits, not-the-reference bit, candidate index), and each round takes the warp minimum of the list heads. Template parameters: the maximum group size (16 or 32) and the candidates per lane (4, 16 or 48, for search windows up to 11, 21 or 39 pixels).
+- **Block matching:** one warp per reference block, 8 warps per thread block for a 2 x 4 tile of reference blocks. The thread block loads the union of the tile's search windows into shared memory.
+  - **Distances:** each lane evaluates runs of 13 horizontally adjacent candidates. Adjacent candidates share 7 of the 8 pixels of each row, so a row of a run takes 20 candidate loads and 8 reference loads for 13 distances. Runs tile each row of the search window, 3 per row for the 39-pixel window.
+  - **Selection key:** distance bits, then the not-the-reference bit, then the candidate's order `run * 13 + position in the run`. Since runs lie in raster order, this orders candidates like their canvas positions.
+  - **Bound:** each lane takes its smallest distances (2 for groups of 16, 4 for groups of 32), and a bitwise binary search over warp sums finds the group-size-th smallest of all of them. Every key of the group lies at or below this bound.
+  - **Selection:** each lane stages its slots at or below the bound in shared memory (at most 16), sorts them with a sorting network and writes them back. Each round takes the warp minimum of the lanes' heads (`__reduce_min_sync` on sm_80 and later), and the winning lane loads its next key from shared memory. Each lane decodes its group position once, after the last round.
+  - **Fallback:** if a lane has more than 16 slots at or below the bound (e.g. flat regions, where many distances tie), the warp keeps sorted lists of the lane's smallest keys and refills them from all its slots.
+  - **Template parameters:** the maximum group size (16 or 32) and the runs per lane (1, 2 or 4, for search windows up to 13, 25 or 39 pixels).
 - **Filtering:** two threads per block of a group, each holding half of the 8 x 8 block: rows 0-3 or 4-7 for the row pass of the 2D transform, then columns 0-3 or 4-7 for the column pass and everything after it. The two threads swap halves between the passes through a small tile in shared memory, which aliases the aggregation accumulators. A group of 16 fills one warp (the two halves are its two 16-lane segments), and a group of 32 fills two warps (one half each), so the 1D Haar transform across the group always runs as butterflies over warp shuffles. Step 1 hard-thresholds and counts the retained coefficients with a group sum. Step 2 computes the noisy spectrum first and multiplies each Wiener coefficient into it as soon as the coefficient is computed. `||W||^2` sums the coefficients in raster order: both threads write them to the tile and each sums all 64. With 32 values per thread, the kernels take at most 128 registers, so 256-thread blocks run two per SM (16 warps).
 - **Constants:** the 8 x 8 transform, inverse and Kaiser window reach the filter kernels as kernel parameters, which live in the constant bank, where the multiplications read them without registers. That is why the filter ops take these three as CPU tensors: the wrapper reads them on the host, without synchronizing with the device.
 - **Aggregation:** sums are int64 fixed point, `round_half_even(x * 2^32)`. Each thread block first adds its contributions in shared memory over the bounding box of its blocks (at most 3088 pixels, 48.25 KiB), then adds each pixel's sum to the global buffers with one 64-bit atomic. On sm_89, 64-bit shared atomics are compare-and-swap loops, so each shared sum is two 32-bit words, with the carry taken from the low word's old value. Thread blocks whose box doesn't fit, or whose groups span two images of the batch, add to the global buffers directly. A final kernel divides the sums in float64.
@@ -63,24 +69,24 @@ Keep both variants in one template, and change the exact variant's arithmetic on
 .venv/bin/python kernels/benchmarks/bm3d.py
 ```
 
-Results on an RTX 4070 SUPER (compute capability 8.9) with CUDA 12.8, driver 595.99.02 and torch 2.11.0+cu128, for a noisy synthetic RGB image (sigma 25), median milliseconds:
+Results on an RTX 4070 SUPER (compute capability 8.9) with CUDA 12.8, driver 595.99.02 and torch 2.11.0+cu128, for a noisy synthetic RGB image (sigma 25), 8 samples x 10 rounds, times in ms as mean ± std per sample:
 
-| input        | variant   | end to end (ms) | Mpx/s | match 1 | hard  | match 2 | wiener |
-|--------------|-----------|-----------------|-------|---------|-------|---------|--------|
-| 512x512      | fast      | 8.45            | 31.0  | 1.51    | 1.34  | 1.59    | 3.70   |
-| 512x512      | exact     | 9.12            | 28.7  | 1.62    | 1.44  | 1.70    | 3.92   |
-| 512x512      | reference | 871.59          | 0.3   | 98.56   | 97.39 | 99.50   | 601.73 |
-| 16 x 512x512 | fast      | 132.97          | 31.5  | 24.39   | 21.38 | 25.31   | 58.95  |
-| 16 x 512x512 | exact     | 141.93          | 29.6  | 25.65   | 23.48 | 26.78   | 63.72  |
-| 1920x1080    | fast      | 64.86           | 32.0  | 12.22   | 9.97  | 13.28   | 27.26  |
-| 1920x1080    | exact     | 67.73           | 30.6  | 12.82   | 10.81 | 13.31   | 29.60  |
-| 3840x2160    | fast      | 260.78          | 31.8  | 48.91   | 40.40 | 51.18   | 112.63 |
-| 3840x2160    | exact     | 280.85          | 29.5  | 51.27   | 43.41 | 53.20   | 120.56 |
+| input        | variant   | end to end (ms) | Mpx/s | match 1       | hard         | match 2       | wiener        |
+|--------------|-----------|-----------------|-------|---------------|--------------|---------------|---------------|
+| 512x512      | fast      | 8.09 ± 0.35     | 32.4  | 0.95 ± 0.15   | 1.44 ± 0.14  | 1.12 ± 0.13   | 4.00 ± 0.28   |
+| 512x512      | exact     | 8.78 ± 0.45     | 29.9  | 1.14 ± 0.15   | 1.55 ± 0.17  | 1.35 ± 0.17   | 4.27 ± 0.32   |
+| 512x512      | reference | 905.87 ± 8.32   | 0.3   | 101.78 ± 0.48 | 93.74 ± 1.40 | 102.33 ± 0.48 | 606.83 ± 3.82 |
+| 16 x 512x512 | fast      | 124.36 ± 0.70   | 33.7  | 14.78 ± 0.36  | 23.79 ± 0.87 | 18.49 ± 0.78  | 64.11 ± 1.02  |
+| 16 x 512x512 | exact     | 137.16 ± 0.70   | 30.6  | 18.17 ± 0.37  | 24.87 ± 0.49 | 22.06 ± 1.67  | 68.78 ± 2.75  |
+| 1920x1080    | fast      | 58.48 ± 2.86    | 35.5  | 7.58 ± 0.52   | 10.81 ± 0.57 | 8.90 ± 0.47   | 29.09 ± 0.82  |
+| 1920x1080    | exact     | 64.76 ± 0.99    | 32.0  | 9.40 ± 0.55   | 11.79 ± 0.56 | 10.89 ± 0.48  | 31.47 ± 0.49  |
+| 3840x2160    | fast      | 239.50 ± 2.07   | 34.6  | 30.70 ± 0.62  | 43.48 ± 0.76 | 35.86 ± 0.63  | 120.06 ± 1.22 |
+| 3840x2160    | exact     | 269.43 ± 5.14   | 30.8  | 38.53 ± 0.46  | 47.41 ± 0.58 | 43.40 ± 0.61  | 128.50 ± 0.72 |
 
-The block-matching kernels run at about 90% of the SM's shared-memory and compute throughput. The filter kernels (hard, wiener) hold half a patch per thread, at most 128 registers, which allows 16 warps per SM.
+The block-matching kernels load each candidate pixel about 2.2 times per row of distances instead of 9 times. The filter kernels (hard, wiener) hold half a patch per thread, at most 128 registers, which allows 16 warps per SM.
 
 Profile with Nsight Compute (may require sudo):
 
 ```bash
-/usr/local/cuda/bin/ncu --target-processes all -k regex:"block_match|filter_kernel" -c 4 --set full -o bm3d .venv/bin/python kernels/benchmarks/bm3d.py --input-shapes "(512, 512)"
+/usr/local/cuda/bin/ncu --target-processes all -k regex:"block_match|filter_kernel" -c 4 --set full -o bm3d .venv/bin/python kernels/benchmarks/bm3d.py --input-shapes "(512, 512)" --skip-reference
 ```
