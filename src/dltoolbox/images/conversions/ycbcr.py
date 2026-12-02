@@ -6,21 +6,16 @@ import numpy as np
 import torch
 
 from dltoolbox.images.conversions._utils import check_rgb_shape
+from dltoolbox.images.conversions.luma import _LUMA_WEIGHTS, _luma_np, _luma_pt
 from dltoolbox.utils import _get_backend
 
-_LUMA_WEIGHTS = np.array([0.299, 0.587, 0.114], dtype=np.float32)
-"""BT.601 luma weights of R, G and B."""
 _CB_SCALE = 0.5 / (1.0 - 0.114)
 _CR_SCALE = 0.5 / (1.0 - 0.299)
 """BT.601 scales of `B - Y` and `R - Y` to Cb and Cr."""
 
 
-def _luma_np(x: np.ndarray) -> np.ndarray:
-    return (x @ _LUMA_WEIGHTS).astype(np.float32)
-
-
 def _rgb_to_ycbcr_np(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    y = _luma_np(x)
+    y = _luma_np(x)  # float32 regardless of input dtype
     cb = ((x[..., 2] - y) * _CB_SCALE).astype(np.float32)
     cr = ((x[..., 0] - y) * _CR_SCALE).astype(np.float32)
     return y, cb, cr
@@ -35,7 +30,7 @@ def _ycbcr_to_rgb_np(y: np.ndarray, cb: np.ndarray, cr: np.ndarray) -> np.ndarra
 
 def _rgb_to_ycbcr_pt(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     x = x.to(torch.float32)
-    y = x @ torch.from_numpy(_LUMA_WEIGHTS).to(x.device)
+    y = _luma_pt(x)
     cb = (x[..., 2] - y) * _CB_SCALE
     cr = (x[..., 0] - y) * _CR_SCALE
     return y, cb, cr
