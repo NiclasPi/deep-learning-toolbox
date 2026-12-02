@@ -5,10 +5,16 @@ import numpy as np
 import pytest
 import torch
 
+import dltoolbox.images.filters.bm3d as bm3d_module
+from dltoolbox.custom_ops import load_kernels
+from dltoolbox.images.filters import _bm3d_ops
 from dltoolbox.images.filters.bm3d import _denoise, bm3d
 from dltoolbox.images.metrics import psnr
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+requires_kernels = pytest.mark.skipif(
+    not torch.cuda.is_available() or not load_kernels(), reason="CUDA with dltoolbox-kernels not available"
+)
 
 DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
 BORDERS: list[Literal["clip", "symmetric"]] = ["clip", "symmetric"]
@@ -68,17 +74,17 @@ DEVICE_CASES = [
 ]
 
 
-# Tests: the reference on the CPU and CUDA give the same bits; with dltoolbox-kernels loaded, CUDA runs the
-# exact kernels, otherwise the reference.
-# Covered by: running this file with and without DLTOOLBOX_DISABLE_KERNELS=1.
-@requires_cuda
-@pytest.mark.parametrize("case", DEVICE_CASES, ids=str)
-def test_cpu_and_cuda_are_bit_identical(case: DeviceCase) -> None:
+def device_image(case: DeviceCase) -> torch.Tensor:
+    """Noisy CPU image of the case, of shape (3, H, W), or (B, 3, H, W) for a batch."""
     sigma = case.sigma if isinstance(case.sigma, float) else max(case.sigma)
     clean = clean_image(case.height, case.width)
     noisy = torch.stack([noisy_image(clean, sigma, seed=seed) for seed in range(case.batch)])
     image = to_uint8(noisy) if case.dtype == torch.uint8 else noisy
-    image = image if case.batch > 1 else image[0]
+    return image if case.batch > 1 else image[0]
+
+
+def assert_cpu_and_cuda_bit_identical(case: DeviceCase) -> None:
+    image = device_image(case)
 
     on_cpu = bm3d(image, case.sigma, border=case.border, deterministic=True)
     on_cuda = bm3d(image.cuda(), case.sigma, border=case.border, deterministic=True).cpu()
@@ -86,7 +92,29 @@ def test_cpu_and_cuda_are_bit_identical(case: DeviceCase) -> None:
     torch.testing.assert_close(on_cuda, on_cpu, atol=0, rtol=0)
 
 
+@pytest.fixture
+def reference_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make bm3d() run the PyTorch references on every device, also with the kernels loaded."""
+    for name in ("bm3d_block_match", "bm3d_hard_threshold", "bm3d_wiener"):
+        monkeypatch.setattr(bm3d_module, name, getattr(_bm3d_ops, name).reference)
+
+
 @requires_cuda
+@pytest.mark.usefixtures("reference_ops")
+@pytest.mark.parametrize("case", DEVICE_CASES, ids=str)
+def test_cpu_and_cuda_reference_are_bit_identical(case: DeviceCase) -> None:
+    """The PyTorch reference gives the same bits on the CPU and on CUDA."""
+    assert_cpu_and_cuda_bit_identical(case)
+
+
+@requires_kernels
+@pytest.mark.parametrize("case", DEVICE_CASES, ids=str)
+def test_cpu_and_cuda_kernels_are_bit_identical(case: DeviceCase) -> None:
+    """The exact CUDA kernels give the same bits as the PyTorch reference on the CPU."""
+    assert_cpu_and_cuda_bit_identical(case)
+
+
+@requires_kernels
 @pytest.mark.parametrize("border", BORDERS)
 def test_fast_is_close_to_exact(border: Literal["clip", "symmetric"]) -> None:
     clean = clean_image(128, 128)
