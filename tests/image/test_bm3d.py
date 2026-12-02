@@ -1,15 +1,17 @@
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import pytest
 import torch
 
 from dltoolbox.images.filters.bm3d import _denoise, bm3d
+from dltoolbox.images.metrics import psnr
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 
 DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
-BORDERS = ["clip", "symmetric"]
+BORDERS: list[Literal["clip", "symmetric"]] = ["clip", "symmetric"]
 
 
 def clean_image(height: int, width: int) -> np.ndarray:
@@ -34,10 +36,6 @@ def to_uint8(x: torch.Tensor) -> torch.Tensor:
     return x.round().to(torch.uint8)
 
 
-def psnr(estimate: torch.Tensor, clean: np.ndarray) -> float:
-    return float(10 * np.log10(255**2 / np.mean((estimate.cpu().double().numpy() - clean) ** 2)))
-
-
 @pytest.mark.parametrize("border", BORDERS)
 def test_both_steps_reduce_noise(border: str) -> None:
     clean = clean_image(96, 128)
@@ -45,8 +43,9 @@ def test_both_steps_reduce_noise(border: str) -> None:
 
     basic, final = _denoise(noisy, 25.0, border, True)
 
-    assert psnr(basic[0], clean) >= psnr(noisy, clean) + 5
-    assert psnr(final[0], clean) >= psnr(basic[0], clean)
+    clean_t = torch.from_numpy(clean)
+    assert psnr(basic[0], clean_t) >= psnr(noisy, clean_t) + 5
+    assert psnr(final[0], clean_t) >= psnr(basic[0], clean_t)
 
 
 @dataclass(frozen=True)
@@ -54,7 +53,7 @@ class DeviceCase:
     height: int
     width: int
     dtype: torch.dtype
-    border: str
+    border: Literal["clip", "symmetric"]
     sigma: float | tuple[float, float, float]
     batch: int = 1
 
@@ -89,17 +88,20 @@ def test_cpu_and_cuda_are_bit_identical(case: DeviceCase) -> None:
 
 @requires_cuda
 @pytest.mark.parametrize("border", BORDERS)
-def test_fast_is_close_to_exact(border: str) -> None:
+def test_fast_is_close_to_exact(border: Literal["clip", "symmetric"]) -> None:
     clean = clean_image(128, 128)
     noisy = torch.stack([noisy_image(clean, 25.0, seed=seed) for seed in range(2)]).cuda()
 
     exact = bm3d(noisy, 25.0, border=border, deterministic=True)
     fast = bm3d(noisy, 25.0, border=border)
 
-    # PSNR(fast, exact) >= 45 dB, as a bound on the MSE, which is 0 where both run the reference
-    assert ((fast.double() - exact.double()) ** 2).mean() <= 255**2 * 10**-4.5
+    clean_cuda = torch.from_numpy(clean).cuda()
+    # one (fast, exact) pair per noise seed, both denoised from the same noisy copy of clean
     for f, e in zip(fast, exact):
-        assert abs(psnr(f, clean) - psnr(e, clean)) <= 0.02
+        # fast is close to exact
+        assert psnr(f, e) >= 45
+        # fast denoises as well as exact
+        assert abs(psnr(f, clean_cuda) - psnr(e, clean_cuda)) <= 0.02
 
 
 @pytest.mark.parametrize("device", DEVICES)
