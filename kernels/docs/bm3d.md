@@ -65,17 +65,17 @@ Keep both variants in one template, and change the exact variant's arithmetic on
 
 Results on an RTX 4070 SUPER (compute capability 8.9) with CUDA 12.8, driver 595.99.02 and torch 2.11.0+cu128, for a noisy synthetic RGB image (sigma 25), median milliseconds:
 
-| input        | variant   | end to end (ms) | Mpx/s | match 1 | hard   | match 2 | wiener |
-|--------------|-----------|-----------------|-------|---------|--------|---------|--------|
-| 512x512      | fast      | 11.86           | 22.1  | 1.64    | 1.94   | 1.74    | 6.00   |
-| 512x512      | exact     | 17.31           | 15.1  | 1.78    | 3.34   | 1.84    | 9.88   |
-| 512x512      | reference | 1590.90         | 0.2   | 420.16  | 97.41  | 423.96  | 643.27 |
-| 1920x1080    | fast      | 92.73           | 22.4  | 13.28   | 15.35  | 13.95   | 49.33  |
-| 1920x1080    | exact     | 135.99          | 15.2  | 13.86   | 27.08  | 14.36   | 79.29  |
-| 3840x2160    | fast      | 377.91          | 21.9  | 53.16   | 60.85  | 55.65   | 195.69 |
-| 3840x2160    | exact     | 550.49          | 15.1  | 55.15   | 109.75 | 57.19   | 316.26 |
-| 16 x 256x256 | fast      | 45.56           | 23.0  | 6.36    | 7.87   | 6.73    | 24.24  |
-| 16 x 256x256 | exact     | 67.17           | 15.6  | 6.84    | 13.12  | 7.18    | 39.17  |
+| input        | variant   | end to end (ms) | Mpx/s | match 1 | hard  | match 2 | wiener |
+|--------------|-----------|-----------------|-------|---------|-------|---------|--------|
+| 512x512      | fast      | 10.53           | 24.9  | 1.51    | 1.77  | 1.59    | 5.44   |
+| 512x512      | exact     | 15.67           | 16.7  | 1.62    | 3.05  | 1.66    | 8.85   |
+| 512x512      | reference | 866.50          | 0.3   | 97.34   | 93.94 | 97.36   | 594.89 |
+| 16 x 512x512 | fast      | 167.22          | 25.1  | 23.65   | 28.02 | 25.47   | 88.03  |
+| 16 x 512x512 | exact     | 244.30          | 17.2  | 25.44   | 48.01 | 27.29   | 141.28 |
+| 1920x1080    | fast      | 83.52           | 24.8  | 12.11   | 13.52 | 12.54   | 45.00  |
+| 1920x1080    | exact     | 124.64          | 16.6  | 12.69   | 23.96 | 13.10   | 71.66  |
+| 3840x2160    | fast      | 337.59          | 24.6  | 49.25   | 54.45 | 50.22   | 176.15 |
+| 3840x2160    | exact     | 498.87          | 16.6  | 50.75   | 97.12 | 52.40   | 288.25 |
 
 The block-matching kernels run at about 90% of the SM's shared-memory and compute throughput. The filter kernels (hard, wiener) are bound by latency: each lane holds a whole 8x8 patch, which takes about 250 registers and leaves room for only 8 warps per SM, too few to hide the latency of the patch loads and of the shared-memory atomics of the aggregation.
 

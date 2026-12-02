@@ -22,6 +22,14 @@ def count_parameters(model: torch.nn.Module, requires_grad: bool = False) -> int
     return sum(p.numel() for p in model.parameters() if not requires_grad or p.requires_grad)
 
 
+def print_table(header: list[str], rows: list[list[str]], *, spacing: int = 2) -> str:
+    """Format rows under a header with every column right-aligned to its widest cell."""
+    widths = [max(len(row[column]) for row in [header, *rows]) for column in range(len(header))]
+    return "\n".join(
+        (" " * spacing).join(f"{cell:>{width}}" for cell, width in zip(row, widths)).rstrip() for row in [header, *rows]
+    )
+
+
 def inverse_permutation(perm: Sequence[int]) -> Tuple[int, ...]:
     inv = [0] * len(perm)
     for i in range(len(perm)):
