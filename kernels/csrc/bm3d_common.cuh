@@ -35,22 +35,33 @@ struct Arith<false> {
   static __device__ __forceinline__ float madd(float a, float b, float c) { return fmaf(a, b, c); }
 };
 
-// Minimum of a 64-bit key over the lanes in `mask`, returned to every lane of it. All lanes in `mask`
-// must call it, and `width` must be a power of two covering them.
-__device__ __forceinline__ uint64_t warp_min(uint64_t key, unsigned mask, int width) {
-  for (int offset = width / 2; offset > 0; offset /= 2) {
-    const uint64_t other = __shfl_xor_sync(mask, key, offset, width);
+// Minimum of a 64-bit key over the warp, returned to every lane. All lanes must call it. From sm_80 on, two
+// single-instruction reductions: the minimum high word, then the minimum low word among its lanes.
+__device__ __forceinline__ uint64_t warp_min(uint64_t key) {
+#if __CUDA_ARCH__ >= 800
+  const auto high = static_cast<unsigned>(key >> 32);
+  const unsigned min_high = __reduce_min_sync(kFullMask, high);
+  const unsigned min_low = __reduce_min_sync(kFullMask, high == min_high ? static_cast<unsigned>(key) : ~0u);
+  return (static_cast<uint64_t>(min_high) << 32) | min_low;
+#else
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+    const uint64_t other = __shfl_xor_sync(kFullMask, key, offset);
     key = other < key ? other : key;
   }
   return key;
+#endif
 }
 
-// Sum of an int over the lanes in `mask`, returned to every lane of it.
-__device__ __forceinline__ int warp_sum(int value, unsigned mask, int width) {
-  for (int offset = width / 2; offset > 0; offset /= 2) {
-    value += __shfl_xor_sync(mask, value, offset, width);
+// Sum of an int over the warp, returned to every lane. All lanes must call it.
+__device__ __forceinline__ int warp_sum(int value) {
+#if __CUDA_ARCH__ >= 800
+  return __reduce_add_sync(kFullMask, value);
+#else
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+    value += __shfl_xor_sync(kFullMask, value, offset);
   }
   return value;
+#endif
 }
 
 // Largest power of two <= n, for n >= 1.
