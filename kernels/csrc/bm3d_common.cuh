@@ -129,43 +129,49 @@ __device__ __forceinline__ void transform_columns(float (&x)[kPatch * Columns], 
 // float32(1 / sqrt(2)), as the reference rounds it
 __device__ __forceinline__ float inv_sqrt2() { return __int_as_float(0x3f3504f3); }
 
-// One butterfly of a Haar level: the low position of a pair becomes (x + partner) * c, the high one
-// (partner - x) * c. The difference is computed as (-x) + partner, which IEEE 754 rounds identically, so
-// that both positions share one addition; the exact variant would otherwise branch per element.
+// One butterfly of a Haar level on the pair (a, b): a becomes (a + b) * c and b becomes (a - b) * c, the
+// difference computed as (-b) + a, which IEEE 754 rounds identically.
 template <bool Exact>
-__device__ __forceinline__ float haar_butterfly(float x, float partner, bool low, bool active) {
+__device__ __forceinline__ void haar_butterfly(float& a, float& b) {
   using A = Arith<Exact>;
-  const float y = A::mul(A::add(low ? x : -x, partner), inv_sqrt2());
-  return active ? y : x;
+  const float sum = A::mul(A::add(a, b), inv_sqrt2());
+  b = A::mul(A::add(-b, a), inv_sqrt2());
+  a = sum;
 }
 
-// Orthonormal full dyadic Haar transform across the lanes of a group, like haar_forward in
-// _bm3d_constants: lane `slot` holds group position `slot` of a group of size `n` (a power of two
-// <= Width). At level h, positions i and i + h (i a multiple of 2h) become (a + b) * c and (a - b) * c.
-// All 32 lanes of the warp must call it; lanes with slot >= n only take part in the shuffles.
-template <bool Exact, int Width, int Values>
-__device__ __forceinline__ void haar_forward(float (&x)[Values], int slot, int n) {
+// Orthonormal full dyadic Haar transform of each of Count sequences x[k * Width .. k * Width + Width - 1] in
+// registers, like haar_forward in _bm3d_constants for a group of size `n` (a power of two <= Width): at level
+// h < n, positions i and i + h (i a multiple of 2h) become (a + b) * c and (a - b) * c. Positions from n on
+// hold zeros, which the butterflies keep zero.
+template <bool Exact, int Width, int Count>
+__device__ __forceinline__ void haar_forward(float (&x)[Width * Count], int n) {
 #pragma unroll
   for (int h = 1; h < Width; h *= 2) {
-    const bool active = h < n && slot % h == 0;
-    const bool low = slot % (2 * h) == 0;
+    if (h < n) {
 #pragma unroll
-    for (int e = 0; e < Values; ++e) {
-      x[e] = haar_butterfly<Exact>(x[e], __shfl_xor_sync(kFullMask, x[e], h), low, active);
+      for (int k = 0; k < Count; ++k) {
+#pragma unroll
+        for (int i = 0; i < Width; i += 2 * h) {
+          haar_butterfly<Exact>(x[k * Width + i], x[k * Width + i + h]);
+        }
+      }
     }
   }
 }
 
 // Inverse of haar_forward: levels in reverse order with a = (s + d) * c and b = (s - d) * c.
-template <bool Exact, int Width, int Values>
-__device__ __forceinline__ void haar_inverse(float (&x)[Values], int slot, int n) {
+template <bool Exact, int Width, int Count>
+__device__ __forceinline__ void haar_inverse(float (&x)[Width * Count], int n) {
 #pragma unroll
   for (int h = Width / 2; h >= 1; h /= 2) {
-    const bool active = h < n && slot % h == 0;
-    const bool low = slot % (2 * h) == 0;
+    if (h < n) {
 #pragma unroll
-    for (int e = 0; e < Values; ++e) {
-      x[e] = haar_butterfly<Exact>(x[e], __shfl_xor_sync(kFullMask, x[e], h), low, active);
+      for (int k = 0; k < Count; ++k) {
+#pragma unroll
+        for (int i = 0; i < Width; i += 2 * h) {
+          haar_butterfly<Exact>(x[k * Width + i], x[k * Width + i + h]);
+        }
+      }
     }
   }
 }

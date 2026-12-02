@@ -50,7 +50,8 @@ __device__ __forceinline__ void load_rows(float (&x)[kHalfArea], const float* __
   }
 }
 
-// Barrier of the two threads of a pair: the same warp for groups of 16, two warps for groups of 32.
+// Barrier of the threads of a group, which includes both threads of each pair: one warp for groups of 16,
+// two warps for groups of 32.
 template <int GroupLanes>
 __device__ __forceinline__ void pair_sync() {
   if constexpr (GroupLanes == bm3d::kWarpSize) {
@@ -85,14 +86,54 @@ __device__ __forceinline__ void rows_to_columns(float (&x)[kHalfArea], float* ti
   pair_sync<GroupLanes>();
 }
 
-// Inverse of rows_to_columns.
+// The group layout, for the Haar transform across the group in registers: thread t = half * GroupLanes + slot
+// of a group holds coefficients t + k * 2 * GroupLanes (raster order, k < kGroupPositions) of all GroupLanes
+// patches of the group, x[k * GroupLanes + s] for patch s. The group's tiles are consecutive, so a warp's
+// threads access consecutive floats of one tile.
 template <int GroupLanes>
-__device__ __forceinline__ void columns_to_rows(float (&x)[kHalfArea], float* tile, int half) {
+__host__ __device__ constexpr int group_positions() {
+  return kHalfArea / GroupLanes;
+}
+
+// Stores the group layout to the group's tiles, as row-major patches.
+template <int GroupLanes>
+__device__ __forceinline__ void store_group(const float (&x)[kHalfArea], float* group_tiles, int group_thread) {
+#pragma unroll
+  for (int k = 0; k < group_positions<GroupLanes>(); ++k) {
+#pragma unroll
+    for (int s = 0; s < GroupLanes; ++s) {
+      group_tiles[s * kTileStride + group_thread + k * 2 * GroupLanes] = x[k * GroupLanes + s];
+    }
+  }
+}
+
+// Moves the pair's patch from columns (x[r * kHalf + j], column kHalf * half + j) to the group layout through
+// the group's tiles. All threads of the block must call it.
+template <int GroupLanes>
+__device__ __forceinline__ void columns_to_group(float (&x)[kHalfArea], float* tile, const float* group_tiles,
+                                                 int half, int group_thread) {
 #pragma unroll
   for (int r = 0; r < kPatch; ++r) {
     *reinterpret_cast<float4*>(tile + r * kPatch + kHalf * half) =
         make_float4(x[r * kHalf], x[r * kHalf + 1], x[r * kHalf + 2], x[r * kHalf + 3]);
   }
+  pair_sync<GroupLanes>();
+#pragma unroll
+  for (int k = 0; k < group_positions<GroupLanes>(); ++k) {
+#pragma unroll
+    for (int s = 0; s < GroupLanes; ++s) {
+      x[k * GroupLanes + s] = group_tiles[s * kTileStride + group_thread + k * 2 * GroupLanes];
+    }
+  }
+  pair_sync<GroupLanes>();
+}
+
+// Moves the group layout to the half's rows of the pair's patch (x[i * kPatch + c], row kHalf * half + i)
+// through the group's tiles. All threads of the block must call it.
+template <int GroupLanes>
+__device__ __forceinline__ void group_to_rows(float (&x)[kHalfArea], const float* tile, float* group_tiles,
+                                              int half, int group_thread) {
+  store_group<GroupLanes>(x, group_tiles, group_thread);
   pair_sync<GroupLanes>();
 #pragma unroll
   for (int i = 0; i < kHalf; ++i) {
@@ -109,30 +150,28 @@ __device__ __forceinline__ void columns_to_rows(float (&x)[kHalfArea], float* ti
   pair_sync<GroupLanes>();
 }
 
-// The half's part of the 3D spectrum of a patch: the 2D transform with `forward`, then Haar across the group.
-// Returns the half's columns, x[r * kHalf + j]. All threads of the block must call it.
+// The 3D spectrum of the group in the group layout: the 2D transform with `forward` of each patch, then Haar
+// across the group. All threads of the block must call it.
 template <bool Exact, int GroupLanes>
 __device__ __forceinline__ void forward_spectrum(float (&x)[kHalfArea], const float* __restrict__ canvas,
                                                  int64_t half_base, int width, bool holds_patch,
-                                                 const float (&forward)[kPatchArea], float* tile, int half,
-                                                 int slot, int n) {
+                                                 const float (&forward)[kPatchArea], float* tile,
+                                                 const float* group_tiles, int half, int group_thread, int n) {
   load_rows(x, canvas, half_base, width, holds_patch);
   bm3d::transform_rows<Exact, kHalf>(x, forward);
   rows_to_columns<GroupLanes>(x, tile, half);
   bm3d::transform_columns<Exact, kHalf>(x, forward);
-  bm3d::haar_forward<Exact, GroupLanes>(x, slot, n);
+  columns_to_group<GroupLanes>(x, tile, group_tiles, half, group_thread);
+  bm3d::haar_forward<Exact, GroupLanes, group_positions<GroupLanes>()>(x, n);
 }
 
-// Sum of w^2 over the pair's whole patch, w in columns as after rows_to_columns, summed sequentially in
-// raster order like the reference; both threads of the pair compute it. All threads of the block must call it.
+// Sum of w^2 over the pair's whole patch, w in the group layout, summed sequentially in raster order like the
+// reference; both threads of the pair compute it. All threads of the block must call it.
 template <bool Exact, int GroupLanes>
-__device__ __forceinline__ float patch_norm2(const float (&w)[kHalfArea], float* tile, int half) {
+__device__ __forceinline__ float patch_norm2(const float (&w)[kHalfArea], const float* tile, float* group_tiles,
+                                             int group_thread) {
   using A = Arith<Exact>;
-#pragma unroll
-  for (int r = 0; r < kPatch; ++r) {
-    *reinterpret_cast<float4*>(tile + r * kPatch + kHalf * half) =
-        make_float4(w[r * kHalf], w[r * kHalf + 1], w[r * kHalf + 2], w[r * kHalf + 3]);
-  }
+  store_group<GroupLanes>(w, group_tiles, group_thread);
   pair_sync<GroupLanes>();
   float norm2 = 0.0f;
 #pragma unroll
@@ -186,10 +225,11 @@ __device__ __forceinline__ int box_width(const int* box) { return box[3] + kPatc
 __device__ __forceinline__ int box_size(const int* box) { return (box[2] + kPatch - box[0]) * box_width(box); }
 
 // Collaborative filtering and aggregation of both BM3D steps. One group per 2 * GroupLanes threads: the
-// thread pair of `slot` holds patch `slot` of the group, one half each. The halves are two lane segments of
-// one warp for groups of 16 and two warps for groups of 32, so the Haar butterflies across the group stay
-// warp shuffles. Step 1 (Wiener = false) hard-thresholds the spectrum of `noisy`; step 2 (Wiener = true)
-// scales it by Wiener coefficients from the spectrum of `basic`.
+// thread pair of `slot` holds patch `slot` of the group, one half each, for the 2D transforms. The halves are
+// two lane segments of one warp for groups of 16 and two warps for groups of 32. For the Haar transform across
+// the group and the shrinkage, the threads hold the group layout (see group_positions). Step 1 (Wiener =
+// false) hard-thresholds the spectrum of `noisy`; step 2 (Wiener = true) scales it by Wiener coefficients from
+// the spectrum of `basic`.
 template <bool Exact, int GroupLanes, bool Wiener>
 __global__ void __launch_bounds__(kBlockThreads, 2)
     filter_kernel(const float* __restrict__ noisy, const float* __restrict__ basic,
@@ -217,7 +257,9 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
   const int half = threadIdx.x / GroupLanes % 2;
   const int segment_base = lane / GroupLanes * GroupLanes;
   const int local_group = threadIdx.x / kGroupThreads;
-  float* tile = reinterpret_cast<float*>(accumulators) + (local_group * GroupLanes + slot) * kTileStride;
+  const int group_thread = threadIdx.x % kGroupThreads;
+  float* group_tiles = reinterpret_cast<float*>(accumulators) + local_group * GroupLanes * kTileStride;
+  float* tile = group_tiles + slot * kTileStride;
   const int64_t group = static_cast<int64_t>(blockIdx.x) * kGroupsPerBlock + local_group;
   const bool group_exists = group < num_groups;
   const int position = group_exists ? indices[group * GroupLanes + slot] : -1;
@@ -261,17 +303,17 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
     const float channel_value =
         channel == 0 ? constants.per_channel[0]
                      : (channel == 1 ? constants.per_channel[1] : constants.per_channel[2]);
-    // the half's rows until rows_to_columns, then its columns, x[r * kHalf + j]
+    // the group layout from forward_spectrum to group_to_rows, around it the half's rows or columns
     float x[kHalfArea];
     float weight;
-    forward_spectrum<Exact, GroupLanes>(x, noisy, half_base, width, holds_patch, constants.forward, tile, half,
-                                        slot, n);
+    forward_spectrum<Exact, GroupLanes>(x, noisy, half_base, width, holds_patch, constants.forward, tile,
+                                        group_tiles, half, group_thread, n);
     if constexpr (Wiener) {
       // Wiener coefficients from the basic estimate, W = B^2 / (B^2 + sigma^2), applied as they are computed,
-      // so that only the noisy spectrum stays live while the tile holds W for its norm
+      // so that only the noisy spectrum stays live while the tiles hold W for its norm
       float w[kHalfArea];
-      forward_spectrum<Exact, GroupLanes>(w, basic, half_base, width, holds_patch, constants.forward, tile, half,
-                                          slot, n);
+      forward_spectrum<Exact, GroupLanes>(w, basic, half_base, width, holds_patch, constants.forward, tile,
+                                          group_tiles, half, group_thread, n);
       const float sigma2 = channel_value;
 #pragma unroll
       for (int e = 0; e < kHalfArea; ++e) {
@@ -279,7 +321,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
         w[e] = A::div(energy, A::add(energy, sigma2));
         x[e] = A::mul(w[e], x[e]);
       }
-      float norm2 = patch_norm2<Exact, GroupLanes>(w, tile, half);
+      float norm2 = patch_norm2<Exact, GroupLanes>(w, tile, group_tiles, group_thread);
       norm2 = holds_patch ? norm2 : 0.0f;
       // fold across the group like fold_sum: the lower half adds the upper half
 #pragma unroll
@@ -297,15 +339,16 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
 #pragma unroll
       for (int e = 0; e < kHalfArea; ++e) {
         const bool keep = fabsf(x[e]) > threshold;
-        retained += keep && holds_patch;
+        // x[e] belongs to patch e % GroupLanes; groups are filled from patch 0
+        retained += keep && e % GroupLanes < n;
         x[e] = keep ? x[e] : 0.0f;
       }
       retained = group_sum<GroupLanes>(retained, tile, half);
       weight = retained > 0 ? A::div(1.0f, static_cast<float>(retained)) : 1.0f;
     }
 
-    bm3d::haar_inverse<Exact, GroupLanes>(x, slot, n);
-    columns_to_rows<GroupLanes>(x, tile, half);
+    bm3d::haar_inverse<Exact, GroupLanes, group_positions<GroupLanes>()>(x, n);
+    group_to_rows<GroupLanes>(x, tile, group_tiles, half, group_thread);
     bm3d::transform_rows<Exact, kHalf>(x, constants.inverse);
     rows_to_columns<GroupLanes>(x, tile, half);
     bm3d::transform_columns<Exact, kHalf>(x, constants.inverse);
