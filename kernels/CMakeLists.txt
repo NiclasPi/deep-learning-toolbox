@@ -71,6 +71,11 @@ target_compile_definitions(dltoolbox_kernels_ops PRIVATE
 target_compile_options(dltoolbox_kernels_ops PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --extra-device-vectorization>
 )
+# Build time: one nvcc per .cu runs its optimizer and ptxas single-threaded. --split-compile spreads both over
+# all cores (same SASS for these kernels), --threads compiles the CUDAARCHS targets in parallel.
+target_compile_options(dltoolbox_kernels_ops PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:--split-compile=0 --threads=0>
+)
 
 # the pure-Python shim ships via [tool.scikit-build] wheel.packages
 install(TARGETS dltoolbox_kernels_ops LIBRARY DESTINATION dltoolbox_kernels)
