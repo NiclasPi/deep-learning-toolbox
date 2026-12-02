@@ -62,11 +62,11 @@ class _ReferenceOnlyOp:
     """
 
     def __init__(self, fn: Callable) -> None:
-        self._fn = fn
+        self.reference = fn
         functools.update_wrapper(self, fn)
 
     def __call__(self, *args, **kwargs):
-        return self._fn(*args, **kwargs)
+        return self.reference(*args, **kwargs)
 
     def register_fake(self, fn: Callable) -> Callable:
         return fn
@@ -89,11 +89,15 @@ def custom_op(name: str) -> Callable[[Callable], Callable]:
     Returns:
         A decorator returning the op, which is called like the decorated function and supports
         ``register_fake`` and ``register_autograd`` as ``torch.library.CustomOpDef`` does.
+        Calling the op on CUDA tensors runs the CUDA kernel if one is loaded. Calling
+        ``op.reference`` instead always runs the decorated PyTorch function, e.g. to compare the two.
     """
 
     def decorator(fn: Callable) -> Callable:
         if not hasattr(torch.library, "custom_op"):
             return _ReferenceOnlyOp(fn)
-        return torch.library.custom_op(f"{_NAMESPACE}::{name}", fn, mutates_args=())
+        op = torch.library.custom_op(f"{_NAMESPACE}::{name}", fn, mutates_args=())
+        op.reference = fn
+        return op
 
     return decorator
