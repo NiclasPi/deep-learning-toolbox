@@ -2,14 +2,16 @@
 
 Run from the repository root with the kernels installed (``uv sync --extra cu128 --extra kernels``)::
 
-    .venv/bin/python kernels/benchmarks/bm3d.py
+    .venv/bin/python kernels/benchmarks/bm3d.py --input-shapes "(512, 512)" "(16, 256, 256)"
 
-Prints a Markdown table of median times in milliseconds and the end-to-end throughput in megapixels
-per second. The PyTorch reference on CUDA is measured for the smallest input only. Inputs are a
+Prints a table of median times in milliseconds and the end-to-end throughput in megapixels
+per second. Shapes are ``(H, W)`` or ``(B, H, W)`` with 3 color channels implied, default ``(512, 512)``.
+The PyTorch reference on CUDA is measured for the first shape only. Inputs are a
 synthetic image (sinusoid, gradient and checkerboard) with Gaussian noise of standard deviation 25.
 """
 
 import argparse
+import ast
 import contextlib
 from collections.abc import Callable, Iterator
 
@@ -20,16 +22,22 @@ from dltoolbox.custom_ops import load_kernels
 from dltoolbox.images.filters import bm3d as bm3d_module
 from dltoolbox.images.filters._bm3d_constants import NORMAL_PROFILE, OPPONENT_MATRIX, channel_sigmas, to_float32_tensor
 from dltoolbox.images.filters._bm3d_ops import bm3d_block_match, bm3d_hard_threshold, bm3d_wiener
+from dltoolbox.utils import print_table
 
 SIGMA = 25.0
-# name, batch, height, width
-INPUTS = [
-    ("512x512", 1, 512, 512),
-    ("1920x1080", 1, 1080, 1920),
-    ("3840x2160", 1, 2160, 3840),
-    ("16 x 256x256", 16, 256, 256),
-]
+DEFAULT_SHAPE = "(512, 512)"
 OPS = (bm3d_block_match, bm3d_hard_threshold, bm3d_wiener)
+
+
+def parse_shape(text: str) -> tuple[int, int, int]:
+    """Parse ``"(H, W)"`` or ``"(B, H, W)"`` into ``(B, H, W)``; the batch size defaults to 1."""
+    try:
+        shape = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        shape = None
+    if not (isinstance(shape, tuple) and len(shape) in (2, 3) and all(isinstance(d, int) and d > 0 for d in shape)):
+        raise argparse.ArgumentTypeError(f'invalid shape {text!r}, expected "(H, W)" or "(B, H, W)"')
+    return shape if len(shape) == 3 else (1, *shape)
 
 
 def noisy_image(batch: int, height: int, width: int) -> torch.Tensor:
@@ -89,30 +97,36 @@ def stage_timings(image: torch.Tensor, exact: bool) -> dict[str, float]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--inputs", nargs="*", default=[name for name, *_ in INPUTS], help="input names to run")
+    parser.add_argument(
+        "--input-shapes",
+        nargs="+",
+        type=parse_shape,
+        default=[parse_shape(DEFAULT_SHAPE)],
+        metavar="SHAPE",
+        help='RGB input shapes "(H, W)" or "(B, H, W)", the channel dimension is always 3 (default: %(default)s)',
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available() or not load_kernels():
         raise SystemExit("Needs CUDA and the dltoolbox-kernels package")
 
+    print(f"GPU: {torch.cuda.get_device_name()}, torch {torch.__version__}, CUDA {torch.version.cuda}")
     columns = ["input", "variant", "end to end (ms)", "Mpx/s", "match 1", "hard", "match 2", "wiener"]
-    print(f"GPU: {torch.cuda.get_device_name()}, torch {torch.__version__}, CUDA {torch.version.cuda}\n")
-    print("| " + " | ".join(columns) + " |")
-    print("|" + "---|" * len(columns))
-    for name, batch, height, width in INPUTS:
-        if name not in args.inputs:
-            continue
+    rows = []
+    for index, (batch, height, width) in enumerate(args.input_shapes):
+        name = f"{height}x{width}" if batch == 1 else f"{batch} x {height}x{width}"
         image = noisy_image(batch, height, width)
         megapixels = batch * height * width / 1e6
-        variants = [("fast", False), ("exact", True)] + ([("reference", True)] if name == INPUTS[0][0] else [])
+        variants = [("fast", False), ("exact", True)] + ([("reference", True)] if index == 0 else [])
         for variant, exact in variants:
             with reference_ops() if variant == "reference" else contextlib.nullcontext():
                 total = median_ms(lambda image=image, exact=exact: bm3d_module.bm3d(image, SIGMA, deterministic=exact))
                 stages = stage_timings(image, exact)
             row = [name, variant, f"{total:.2f}", f"{megapixels / total * 1e3:.1f}"]
             row += [f"{stages[stage]:.2f}" for stage in columns[4:]]
-            print("| " + " | ".join(row) + " |", flush=True)
+            rows.append(row)
         del image
         torch.cuda.empty_cache()
+    print(print_table(columns, rows))
 
 
 if __name__ == "__main__":
