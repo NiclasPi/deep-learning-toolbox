@@ -306,13 +306,15 @@ __global__ void __launch_bounds__(kThreads) block_match_kernel(const float* __re
       kept_slots[i * bm3d::kWarpSize + lane] = static_cast<uint32_t>(list[i]);
     }
     uint64_t head = list[0];
-    int popped = 0;
+    const uint32_t* next_bits = kept_bits + bm3d::kWarpSize + lane;
+    const uint32_t* const end_bits = kept_bits + kMaxKept * bm3d::kWarpSize;
     for (int round = 0; round < group_size; ++round) {
       const uint64_t best = bm3d::warp_min(head);
       if (head == best) {
-        ++popped;
-        const int next = popped * bm3d::kWarpSize + lane;
-        head = popped < kMaxKept ? (static_cast<uint64_t>(kept_bits[next]) << 32) | kept_slots[next] : kNoKey;
+        head = next_bits < end_bits
+                   ? (static_cast<uint64_t>(next_bits[0]) << 32) | next_bits[kMaxKept * bm3d::kWarpSize]
+                   : kNoKey;
+        next_bits += bm3d::kWarpSize;
       }
       mine = lane == round ? best : mine;
     }
