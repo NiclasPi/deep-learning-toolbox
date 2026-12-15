@@ -335,8 +335,6 @@ def create_dataset_from_paths(
     batch_item_errors: list[BatchProcessItemError] = []
     # original indices of samples in the order they were written to the dataset
     original_indices_in_order: list[int] = []
-    # encoded extra payloads in the order they were written to the dataset
-    encoded_extras_in_order: list[bytes] = []
     worker_extra_encoder: PayloadEncoder[Any] | None = None
     if extra_key is not None:
         worker_extra_encoder = extra_encoder if extra_encoder is not None else _default_json_encoder
@@ -352,6 +350,12 @@ def create_dataset_from_paths(
                 compression=h5_compression,
                 compression_opts=h5_compression_opts,
             )
+            # written batch by batch, so the main process holds one batch of payloads at a time
+            extra_dataset: h5py.Dataset | None = None
+            if extra_key is not None:
+                extra_dataset = h5_file.create_dataset(
+                    name=extra_key, shape=(num_samples,), dtype=h5py.vlen_dtype(np.uint8), maxshape=(None,)
+                )
             index = 0
 
             with ProcessPoolExecutor(max_workers=mp_cfg.max_processes) as executor:
@@ -395,7 +399,15 @@ def create_dataset_from_paths(
                             # preserving their within-batch order
                             batch_start_index = batch_start_map[batch_id]
                             original_indices_in_order.extend(batch_start_index + offset for offset in ok_offsets)
-                            encoded_extras_in_order.extend(encoded_extras)
+
+                            # payloads were encoded by the workers in on-disk order
+                            if extra_dataset is not None:
+                                if len(encoded_extras) != actual_count:
+                                    raise SampleCountMismatchError(actual_count, len(encoded_extras))
+                                # write_direct, as slice assignment restacks equal-length payloads into a 2-D array
+                                extra_dataset.write_direct(
+                                    _bytes_to_vlen_uint8(encoded_extras), dest_sel=range(index, index + actual_count)
+                                )
 
                             # extend item errors
                             batch_item_errors.extend(item_errors)
@@ -421,14 +433,14 @@ def create_dataset_from_paths(
                     for _ in range(mp_cfg.max_processes):
                         free_slots_queue.put(None)
 
-            # resize the dataset to its actual size
+            # resize the datasets to their actual size
             dataset.resize(index, axis=0)
+            if extra_dataset is not None:
+                extra_dataset.resize(index, axis=0)
 
             # the data length, the per-sample order list, and the header's num_samples must all agree
             if len(original_indices_in_order) != index:
                 raise SampleCountMismatchError(index, len(original_indices_in_order))
-            if extra_key is not None and len(encoded_extras_in_order) != index:
-                raise SampleCountMismatchError(index, len(encoded_extras_in_order))
 
             # loader failures shrink the dataset, so a DatasetMetadata header still claiming the
             # original count would fail num_samples validation at load; rewrite it to the count
@@ -448,12 +460,6 @@ def create_dataset_from_paths(
                 h5_file.create_dataset(sample_ids_key, data=ordered_ids, dtype=h5py.string_dtype())
                 h5_file.create_dataset(
                     sample_meta_key, data=_encode_to_vlen_uint8(ordered_meta, encoder), dtype=h5py.vlen_dtype(np.uint8)
-                )
-
-            # payloads were already encoded by the workers in on-disk order
-            if extra_key is not None:
-                h5_file.create_dataset(
-                    extra_key, data=_bytes_to_vlen_uint8(encoded_extras_in_order), dtype=h5py.vlen_dtype(np.uint8)
                 )
     finally:
         for shm in slot_shms:
